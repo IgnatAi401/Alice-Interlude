@@ -16,6 +16,6 @@ Alice 是一个单实例的持续叙事角色，运行在一台 Mac 上。她有
 
 ## 技术栈
 
-TypeScript · Node 24（内置 SQLite）· Anthropic Messages API（兼容协议的模型均可）· Telegram Bot API
+TypeScript · Node 26（内置 SQLite）· Anthropic Messages API（兼容协议的模型均可）· Telegram Bot API
 
 设计细节见 [docs/](docs/README.md)。

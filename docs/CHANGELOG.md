@@ -16,7 +16,7 @@
 - 新增网站接口（默认关闭，`/web on` 开启）：在 `127.0.0.1:8787/alice` 提供通用 HTTP 接口 `POST /api/message`、`GET /api/history`、`GET /api/events`（SSE），经 Cloudflare Tunnel 对外为 `api.ignat.ai/alice/api/...`；接口来的对话一律是 public 等级。访客用服务器分配的身份码 `visitorId`（`v_` + 8 位）+ 密码 `visitorKey`（8 位，不分大小写，便于手输找回）区分；也可用访客模式（`guest: true`）只拿一个 `g_` 码，闲置 `web.guestIdleMinutes`（默认 60）分钟后作废。不需要额外密钥。`api.ignat.ai/` 与 `/alice/` 显示静态说明页，其他路径 404。用法见 `docs/guide/CONFIGURATION.md`，部署见 `docs/guide/DEPLOYMENT.md` 第 5 节。
 - 管理命令接入 Telegram 命令菜单：启动时自动注册（只在主人私聊显示），使用短名如 `/status`、`/memory_facts`，旧写法 `/interlude.xxx` 仍有效。新增 `/start` 检测是否在线、`/help [命令名]` 用富文本列出每条命令的用法与例子。
 - 模型服务可更换：新增环境变量 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`、`LLM_COMPACTION_MODEL`、`LLM_ALTER_MODEL`、`LLM_MAX_TOKENS`、`LLM_TIMEOUT_SECONDS`、`LLM_VISION`，可接入 DeepSeek 等兼容 Anthropic Messages 协议的服务，并覆盖 `config.json` 的模型设置；模型名不再限于 `claude-*`。`ANTHROPIC_API_KEY` 仍可用。
-- 运行环境改为 Node.js 24.x（不再支持 22.x）。
+- 运行环境改为 Node.js 26.x（不再支持 22.x、24.x）。
 - 移除 `test/` 自动化测试与 `pnpm test`；开发检查改为 `pnpm typecheck`、`pnpm build` 和实际运行验证。
 - 文档整理到 `docs/guide/`（使用说明）和 `docs/design/`（设计说明）。
 - 新增必填环境变量 `ALICE_OWNER_CHAT_ID`（主人私聊 chat id，须在 `TELEGRAM_CHAT_IDS` 中）。
