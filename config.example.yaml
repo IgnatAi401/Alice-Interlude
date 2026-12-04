@@ -116,6 +116,30 @@ telegram:
 #     fixedPrompt: ""
 #     stylePrompt: Concise, factual, chronological, and concrete.
 
+# ---- 多模型路由（试用，见 docs/guide/CONFIGURATION.md；不写则沿用 LLM_* 单模型）----
+# 目前每类调用只用第一个满足数据级别与能力的候选，失败不切换；when、budget、dailyRequests、turn 暂只校验。
+# llm:
+#   providers:
+#     deepseek:    { protocol: anthropic, baseUrl: https://api.deepseek.com/anthropic, keyEnv: DEEPSEEK_API_KEY, dataPolicy: private,
+#                    budget: { monthlyUsd: 3, dailyUsd: 0.3, timezone: Asia/Shanghai } }
+#     gemini-free: { protocol: gemini, keyEnv: GEMINI_FREE_API_KEY, dataPolicy: session }   # quotaTimezone 默认 America/Los_Angeles
+#     gemini-paid: { protocol: gemini, keyEnv: GEMINI_PAID_API_KEY, dataPolicy: private,
+#                    budget: { monthlyUsd: 10, reserveUsd: 1, ampleMarginUsd: 0.5, pace: true } }
+#   models:
+#     ds-flash:   { provider: deepseek, model: deepseek-flash, thinking: off, tools: true,
+#                   price: [{ from: 2026-01-01, input: 0.30, cached: 0.006, output: 1.20 }] }
+#     free-flash: { provider: gemini-free, model: gemini-3.8-flash, thinking: low, dailyRequests: 20 }
+#     free-lite:  { provider: gemini-free, model: gemini-3.5-flash-lite, thinking: off, dailyRequests: 500 }
+#     paid-flash: { provider: gemini-paid, model: gemini-3.8-flash, thinking: low,
+#                   price: [{ from: 2026-01-01, input: 0.75, cached: 0.075, output: 3.75 },
+#                           { from: 2027-01-01, input: 1.50, cached: 0.15, output: 7.50 }] }
+#   routes:
+#     visitor-chat: [free-flash, { model: paid-flash, when: surplus }, free-lite, ds-flash]
+#     owner-chat:   [{ model: paid-flash, when: surplus }, ds-flash]
+#     background:   [{ model: paid-flash, when: ample }, ds-flash]
+#     memory:       [{ model: paid-flash, when: ample }, ds-flash]
+#     public-aux:   [free-lite, ds-flash]
+
 # ---- 记忆 ----
 # memory:
 #   enabled: true
@@ -160,7 +184,7 @@ telegram:
 #   publicDigestEntryThreshold: 20
 #   consolidateEnabled: false       # 每晚整理记忆
 #   consolidateAt: "04:00"
-#   visitorTtlDays: 30              # 访客记录保留天数，0 为永不过期
+#   visitorTtlDays: 0               # 访客记录保留天数，0 为永不过期（需同时开启 consolidateEnabled 才会删除）
 #   visitorDigestLimit: 5           # 主人私聊时附上最近几位访客的对话摘录，0 为关闭
 #   visitorDigestDays: 3            # 只摘录这么多天内活跃过的访客
 
@@ -246,6 +270,11 @@ telegram:
 #   maxStreamsPerVisitor: 3
 #   guestIdleMinutes: 60
 #   renamesPerMonth: 3              # 0 为禁止改名
+
+# ---- 人可读档案 journal：访客对话与剧情概要的 Markdown 文件，只存在本机 ----
+# journal:
+#   enabled: true
+#   dir: data/journal
 
 # ---- 日志 ----
 # logging:

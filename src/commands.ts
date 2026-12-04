@@ -4,6 +4,7 @@ import { INTERLUDE_VERSION } from './meta'
 import { HtmlReply, Runtime, MessageSession as Session } from './runtime'
 import { InterludeService } from './service'
 import { StorySetting } from './types'
+import type { CallCategory, CallTag, DataLevel } from './llm/types'
 
 function missingSession(): never { throw new Error('管理命令只能在 Telegram 聊天中执行。') }
 
@@ -44,7 +45,7 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
         `<b>已运行</b>　${formatDuration(process.uptime())}`,
         `<b>本机时间</b>　${escapeHtml(new Date().toLocaleString('zh-CN', { hour12: false }))}`,
         `<b>故事</b>　${story ? `${escapeHtml(story.setting.character.name)}（${story.status === 'active' ? '运行中' : story.status === 'paused' ? '已暂停' : escapeHtml(story.status)}）` : '尚未创建'}`,
-        `<b>模型</b>　<code>${escapeHtml(service.config.model.model)}</code>`,
+        `<b>模型</b>　<code>${escapeHtml(service.mainModelLabel())}</code>`,
         `<b>工具</b>　${service.toolsEnabled ? '开启' : '关闭'}　<b>网站接口</b>　${service.webRunning ? '开启' : '关闭'}`,
         '',
         '<i>发送 /help 查看全部命令。</i>',
@@ -58,7 +59,12 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
     })
 
   ctx.command('interlude.doctor', '检查当前 config.yaml 档案、权限与模型是否适合启动故事')
-    .action(async ({ session = missingSession() }) => formatStoryStartReadiness(await service.storyStartReadiness(session)))
+    .action(async ({ session = missingSession() }) => {
+      const report = formatStoryStartReadiness(await service.storyStartReadiness(session))
+      if (!requireManager(service, session)) return report
+      const stats = await service.storageStats()
+      return `${report}\n\n数据库：${(stats.bytes / 1024 / 1024).toFixed(1)} MB（不含 WAL）；访客 ${stats.visitors} 位，网站身份 ${stats.webIdentities} 个。`
+    })
 
   ctx.command('interlude.story.start', '管理员：从当前 config.yaml 档案手动启动第一份运行中故事')
     .action(async ({ session = missingSession() }) => startStoryFromConfig(session))
@@ -88,7 +94,9 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
         `关系人数：${(await service.participants(story.id)).length}`,
         `故事状态：${story.status}`,
         `已写到：${story.cursorAt.toISOString()}`,
-        `模型：${service.config.model.baseUrl || 'https://api.anthropic.com'} / ${service.config.model.model}（Messages 协议，thinking 关闭）`,
+        service.llm.routing.legacy
+          ? `模型：${service.llm.routing.models[service.llm.routing.legacy.narrative].provider.baseUrl} / ${service.mainModelLabel()}（Messages 协议，thinking 关闭）`
+          : `模型：${service.mainModelLabel()}`,
         `主人私聊工具：${service.toolsEnabled ? '开启' : '关闭'}（/tools）`,
         `网站接口：${service.webRunning ? '开启' : '关闭'}（/web）`,
         `今日非主人轮数：${service.quota.status().used} / ${service.quota.limit}（/quota）`,
@@ -132,6 +140,18 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
       }
       const { used, limit: max } = service.quota.status()
       return `${raw ? '已修改。' : ''}今日非主人轮数：${used} / ${max}${used >= max ? '（已用完，明天零点重置）' : ''}。`
+    })
+
+  ctx.command('interlude.route [action:string]', '查看模型路由、今日用量与费用；probe 给每个模型发一个极小请求做检查')
+    .action(async ({ session = missingSession() }, action) => {
+      if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
+      if (action && action !== 'probe') return '用法：/route 查看；/route probe 检查每个模型。'
+      if (action === 'probe') {
+        const results = await service.llm.probe()
+        return ['模型检查结果：', ...results.map(result =>
+          `${result.ok ? '✅' : '⚠️'} ${result.model}：${result.ok ? '正常' : `${result.configError ? '配置或密钥有误，' : ''}${result.detail}`}`)].join('\n')
+      }
+      return await routeReport(service)
     })
 
   ctx.command('interlude.pause', '暂停当前故事的自动处理，不删除任何记录')
@@ -358,12 +378,36 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
       ].join('\n')
     })
 
+  ctx.command('interlude.visitor.forget <key:string>', '管理员：删除某个访客的全部记录（剧本、事实、网页聊天记录和 journal 文件）；执行前会询问 y/n')
+    .action(async ({ session = missingSession() }, key) => {
+      if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
+      const story = await requireStory(service, session)
+      if (typeof story === 'string') return story
+      if (!key || !/^(?:visitor:)?(?:web|tg|tg-group):\S+$/.test(key.trim())) return '访客标识无效，应形如 web:v_ABCD2345、tg:123 或 tg-group:-100123（可用 /memory_visitors 查看）。'
+      if (!await askConfirmation(session, `即将删除 ${key.trim()} 的剧本条目、事实、网页聊天记录和 journal 文件，无法恢复（数据库备份中的副本 14 天内轮换掉）。确认执行吗？(y/n)`)) return '操作已取消。'
+      const result = await service.forgetVisitor(story.id, key)
+      if (!result) return '访客标识无效。'
+      return `已删除 ${result.audience} 的 ${result.removed} 条记忆类记录、${result.messages} 条网页聊天记录和 journal 文件。网站身份码仍可使用。`
+    })
+
+  ctx.command('interlude.journal.rebuild <key:string>', '管理员：从数据库重建某个访客的 journal 文件')
+    .action(async ({ session = missingSession() }, key) => {
+      if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
+      const story = await requireStory(service, session)
+      if (typeof story === 'string') return story
+      if (!service.journal.enabled) return 'journal 已关闭（journal.enabled）。'
+      if (!key || !/^(?:visitor:)?(?:web|tg|tg-group):\S+$/.test(key.trim())) return '访客标识无效，应形如 web:v_ABCD2345、tg:123 或 tg-group:-100123。'
+      const result = await service.rebuildVisitorJournal(story.id, key)
+      if (!result) return '访客标识无效。'
+      return result.count ? `已重建 ${result.key} 的 journal，共 ${result.count} 条消息。` : `${result.key} 没有消息记录，已删除其 journal 文件。`
+    })
+
   ctx.command('interlude.memory.consolidate', '管理员：立即执行一次每晚记忆整理（合并重复事实、矛盾检查、删除过期访客记录）；执行前会询问 y/n')
     .action(async ({ session = missingSession() }) => {
       if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
       const story = await requireStory(service, session)
       if (typeof story === 'string') return story
-      const ttl = service.config.memory?.visitorTtlDays ?? 30
+      const ttl = service.config.memory?.visitorTtlDays ?? 0
       const expiry = ttl > 0 ? `超过 ${ttl} 天的访客记录会被替换为占位符，无法恢复` : '访客记录不会过期（visitorTtlDays=0）'
       if (!await askConfirmation(session, `即将整理长期事实：合并重复、让被新事实推翻的旧事实失效；${expiry}。确认执行吗？(y/n)`)) return '操作已取消。'
       const result = await service.consolidateStory(story)
@@ -492,6 +536,42 @@ export function commandMenu(ctx: Runtime) {
   }))
 }
 
+const CATEGORY_LABEL: Record<CallCategory, string> = {
+  'owner-chat': '主人私聊', 'visitor-chat': '访客与群聊', background: '后台推进', memory: '记忆整理', 'public-aux': '公开辅助',
+}
+
+/** /route: the parsed routing, today's and this month's booked usage, last probe and error per model. */
+async function routeReport(service: InterludeService) {
+  const routing = service.llm.routing
+  const time = (date: Date) => date.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  const usd = (value: number) => `$${value.toFixed(value && value < 0.01 ? 4 : 2)}`
+  const pick = (tag: CallTag) => {
+    try { return service.llm.select(tag, { system: [], messages: [], temperature: 0, maxTokens: 1, timeout: 1 }).id } catch { return '无可用模型' }
+  }
+  const lines = [routing.source === 'llm'
+    ? '模型路由：llm 段（12a：每类取第一个可用候选，不做失败切换，带 when 的候选暂不使用）'
+    : '模型路由：LLM_* 单模型（未写 llm 段）']
+  if (routing.legacy) {
+    const tasks = { narrative: '主叙事', compaction: '记忆压缩', alter: 'Alter 分析', name: '姓名审查' } as const
+    for (const [task, label] of Object.entries(tasks)) lines.push(`  ${label} → ${routing.legacy[task as keyof typeof tasks]}`)
+  } else {
+    const rows: Array<[CallCategory, DataLevel]> = [['owner-chat', 'private'], ['visitor-chat', 'session'], ['background', 'private'],
+      ['memory', 'private'], ['public-aux', 'public'], ['public-aux', 'session']]
+    for (const [category, level] of rows) {
+      lines.push(`  ${CATEGORY_LABEL[category]}（${category}，${level}）→ ${pick({ category, dataLevel: level, task: 'narrative' })}`)
+    }
+  }
+  lines.push('', '模型：')
+  for (const row of await service.llm.usageSummary()) {
+    const { spec } = row
+    lines.push(`• ${spec.id}：${spec.provider.id} / ${spec.model}，思考 ${spec.thinking}，可收 ${spec.provider.dataPolicy}`)
+    lines.push(`  今日 ${row.todayRequests}${spec.dailyRequests ? ` / ${spec.dailyRequests}` : ''} 次，${usd(row.todayUsd)}；本月 ${usd(row.monthUsd)}${spec.prices.length ? '' : '（无价格表，不计费用）'}`)
+    if (row.probe) lines.push(`  probe：${row.probe.ok ? '正常' : `${row.probe.configError ? '配置或密钥有误，' : ''}${row.probe.detail}`}（${time(row.probe.at)}）`)
+    if (row.lastError) lines.push(`  最近错误：${row.lastError.message}（${time(row.lastError.at)}）`)
+  }
+  return lines.join('\n')
+}
+
 function shortDescription(description: string) {
   return description.replace(/^(?:管理员|高级)：/, '').split('；')[0]
 }
@@ -512,6 +592,7 @@ const HELP_SECTIONS: Array<{ title: string; commands: Record<string, CommandDoc>
   { title: '🔌 功能开关', commands: {
     'interlude.tools': { detail: '状态存在数据库中，重启后保持。默认关闭。', example: '/tools on' },
     'interlude.web': { detail: '立即开关端口，重启后保持。默认关闭。', example: '/web on' },
+    'interlude.route': { detail: '不写 llm 段时只有一个模型。probe 会产生几次极小的付费请求；参数被拒、模型不存在或 key 无效时显示“配置或密钥有误”，只是报告，不会让路由跳过该模型。', example: '/route probe' },
     'interlude.quota': { detail: '每条访客消息、其他私聊消息、每次群聊发言各算一轮，按故事时区每天零点重置。默认 200，修改后立即生效并保持。', example: '/quota 300' },
   } },
   { title: '🔍 查看', commands: {
@@ -531,6 +612,8 @@ const HELP_SECTIONS: Array<{ title: string; commands: Record<string, CommandDoc>
     'interlude.memory.private': { example: '/memory_private e34' },
     'interlude.memory.visitors': {},
     'interlude.memory.visitor': { example: '/memory_visitor tg:123456' },
+    'interlude.visitor.forget': { detail: '网站访客写 web:v_ 码或 web:g_ 码。数据库备份里的副本不会删除，14 天内轮换掉。', example: '/visitor_forget web:v_ABCD2345', confirm: true },
+    'interlude.journal.rebuild': { detail: '只重建访客文件；剧情概要不可重建。', example: '/journal_rebuild web:v_ABCD2345' },
     'interlude.memory.consolidate': { confirm: true },
     'interlude.compact': {},
   } },

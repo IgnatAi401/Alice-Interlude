@@ -1,6 +1,6 @@
 export { INTERLUDE_VERSION as version } from './meta'
 export { resolveConfig } from './config'
 export { InterludeService } from './service'
-export { AnthropicNarrator } from './narrator'
+export { LlmNarrator } from './narrator'
 export { TelegramBot } from './adapters/telegram-private'
 export * from './types'

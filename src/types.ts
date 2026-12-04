@@ -1,6 +1,7 @@
 import type { Audience, ClassifiedAudience } from './memory/audience'
 import type { LifeRhythm, UrgeState } from './urge'
 import type { TurnTools } from './capabilities/loop'
+import type { CallTag } from './llm/types'
 
 export type StoryStatus = 'active' | 'paused' | 'archived'
 
@@ -546,7 +547,8 @@ export interface GroupContext {
 
 export interface NarrativeProvider {
   /** tools is present only for turns whose tier allows tools (capabilities/loop.ts). */
-  decide(request: NarrativeRequest, tools?: TurnTools): Promise<NarrativeDecision>
+  /** call: category and outbound data level fixed by the host (roadmap 12.3, S18). */
+  decide(request: NarrativeRequest, tools?: TurnTools, call?: Pick<CallTag, 'category' | 'dataLevel'>): Promise<NarrativeDecision>
   /** A low-frequency side analysis; absent providers leave the trigger pending. */
   analyzeAlter?(request: AlterAnalysisRequest, config: AlterSystemConfig): Promise<AlterAnalysisDecision>
   /** Website visitor name check; a throw makes the website refuse the name (fail closed). */

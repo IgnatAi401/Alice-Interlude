@@ -1,4 +1,4 @@
-import { Runtime, Logger } from './runtime'
+import { randomUUID } from 'node:crypto'
 import {
   AlterAnalysisDecision, AlterAnalysisRequest, AlterSystemConfig, CompactionDecision, CompactionRequest,
   NarrativeDecision, NarrativeProvider, OverlayCompactionDecision, OverlayCompactionRequest,
@@ -7,10 +7,12 @@ import {
 } from './types'
 import { storyLocalTimeContext } from './time'
 import { AUDIENCE_CLASSIFICATION_RULES } from './memory/classify'
-import { runToolLoop, type LoopMessage, type LoopResponse, type ToolChoice, type TurnTools } from './capabilities/loop'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { runToolLoop, type LoopResponse, type TurnTools } from './capabilities/loop'
+import type { LlmClient } from './llm/client'
+import { parseJsonResponse } from './llm/json'
+import type { CallTag, ImageBlock, LlmRequest, TextBlock } from './llm/types'
 export { storyLocalTimeContext } from './time'
+export type { CacheControl, ImageBlock, TextBlock } from './llm/types'
 
 export interface ModelConfig {
   /** Any Anthropic Messages compatible endpoint, e.g. DeepSeek's /anthropic; requests go to `<baseUrl>/v1/messages`. */
@@ -39,22 +41,8 @@ export interface CompactionConfig {
   stylePrompt: string
 }
 
-export interface CacheControl { type: 'ephemeral'; ttl: '1h' | '5m' }
-export interface TextBlock { type: 'text'; text: string; cache_control?: CacheControl }
-export interface ImageBlock {
-  type: 'image'
-  source: { type: 'base64'; media_type: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp'; data: string }
-}
-export interface AnthropicUsage {
-  input_tokens: number
-  output_tokens: number
-  cache_creation_input_tokens: number
-  cache_read_input_tokens: number
-}
-interface MessagesResponse extends LoopResponse {
-  usage?: Partial<AnthropicUsage>
-}
-interface SendOptions { model: string; temperature: number; maxTokens: number; timeout: number }
+/** Generation settings stay per task; which model runs them comes from the routing (llm/). */
+interface SendOptions { temperature: number; maxTokens: number; timeout: number }
 
 const cachedText = (text: string, ttl: '1h' | '5m' = '1h'): TextBlock => ({
   type: 'text', text, cache_control: { type: 'ephemeral', ttl },
@@ -72,18 +60,9 @@ function appendCachedHistory(content: TextBlock[], label: string, entries: unkno
   content[content.length - 1].cache_control = { type: 'ephemeral', ttl: '5m' }
 }
 
-export const DEFAULT_MODEL_BASE_URL = 'https://api.anthropic.com'
-// Model codes go into the request body only; this just rejects whitespace and control characters.
-export const MODEL_NAME_PATTERN = /^[a-z0-9][a-z0-9._:/-]*$/i
-
-/** LLM_API_KEY wins; ANTHROPIC_API_KEY is kept so existing deployments keep working. */
-export function modelApiKey(env: NodeJS.ProcessEnv = process.env) {
-  return env.LLM_API_KEY?.trim() || env.ANTHROPIC_API_KEY?.trim() || ''
-}
-
-export function hasAnthropicCredentials(config: ModelConfig) {
-  return !!modelApiKey() && !!config.model?.trim()
-}
+// Category and data level of the fixed-purpose calls (roadmap 12.3); chat turns get theirs from the service.
+const MEMORY_CALL = { category: 'memory', dataLevel: 'private' } as const
+const UNTAGGED_TURN = { category: 'background', dataLevel: 'private' } as const
 
 export class SilentCompactor implements NarrativeCompactor {
   async compact(): Promise<CompactionDecision> { return {} }
@@ -92,31 +71,28 @@ export class SilentCompactor implements NarrativeCompactor {
   async consolidateFacts(): Promise<FactConsolidationDecision> { return {} }
 }
 
-/** Every task uses the native Messages protocol with thinking explicitly disabled. */
-export class AnthropicNarrator implements NarrativeProvider, NarrativeCompactor {
-  private readonly logger?: Logger
-  lastUsage?: AnthropicUsage
+/** Builds prompts and parses JSON; sending, model choice and bookkeeping live in llm/. */
+export class LlmNarrator implements NarrativeProvider, NarrativeCompactor {
+  constructor(private client: LlmClient, private config: ModelConfig) {}
 
-  private dumpCount = 0
-
-  /** dumpRequestsDir: diagnostic-only copy of every request body (no headers) for canary checks. */
-  constructor(private ctx: Pick<Runtime, 'http' | 'logger'>, private config: ModelConfig, silentLogs = false, private dumpRequestsDir?: string) {
-    if (!silentLogs) this.logger = ctx.logger('interlude')
-  }
-
-  async decide(request: NarrativeRequest, tools?: TurnTools): Promise<NarrativeDecision> {
+  /** call: category and data level fixed by the service from the turn's tier (S18); an untagged turn counts as private. */
+  async decide(request: NarrativeRequest, tools?: TurnTools, call?: Pick<CallTag, 'category' | 'dataLevel'>): Promise<NarrativeDecision> {
     const prompt = buildNarrativeMessages(request, this.config)
     const options: SendOptions = {
-      model: this.config.model, temperature: this.config.mainTemperature ?? 0.8,
+      temperature: this.config.mainTemperature ?? 0.8,
       maxTokens: this.config.mainMaxTokens ?? 4096, timeout: this.config.mainTimeout ?? 60_000,
     }
-    if (!tools?.definitions.length) return this.send<NarrativeDecision>(prompt.system, prompt.content, options)
+    const tag: CallTag = { ...(call ?? UNTAGGED_TURN), task: 'narrative', turnId: tools?.turnId ?? randomUUID() }
+    if (!tools?.definitions.length) return this.send<NarrativeDecision>(tag, prompt.system, prompt.content, options)
     // tools precede system in the cache prefix; the breakpoint on the last
     // system block covers both, giving each tier one stable prefix.
     const { cache_control: _cache, ...stable } = prompt.system[0]
     const system = [stable, cachedText(toolSystemPrompt(tools.promptNotes))]
+    const first: LlmRequest = { system, messages: [{ role: 'user', content: prompt.content }], tools: tools.definitions, ...options }
+    // One model for the whole tool loop: a turn never switches models once a tool may have run.
+    const spec = this.client.select(tag, first)
     const response = await runToolLoop(prompt.content, tools, (messages, toolChoice) =>
-      this.post(this.body(system, messages, options, tools, toolChoice), options.timeout))
+      this.client.sendTo(spec, tag, { ...first, messages, toolChoice }))
     return parseJsonResponse<NarrativeDecision>(finalText(response), 'Anthropic Messages')
   }
 
@@ -130,7 +106,7 @@ export class AnthropicNarrator implements NarrativeProvider, NarrativeCompactor 
       cachedText(JSON.stringify({ settingOverlay, existingFacts: orderedRecords(existingFacts) }))]
     appendCachedHistory(content, 'entries', entries)
     content.push(textBlock({ ...current, evolvingState: liveState }), textBlock({ interval }))
-    return this.send<CompactionDecision>(
+    return this.send<CompactionDecision>({ ...MEMORY_CALL, task: 'compaction' },
       [cachedText(compactionPrompt(this.config.fixedPrompt, config?.mainPrompt, config?.fixedPrompt, config?.stylePrompt))],
       content,
       this.compactionOptions(),
@@ -144,7 +120,7 @@ export class AnthropicNarrator implements NarrativeProvider, NarrativeCompactor 
     const content: TextBlock[] = [cachedText(JSON.stringify({ canon })), cachedText(JSON.stringify({ earlierSnapshots }))]
     appendCachedHistory(content, 'patches', patches)
     content.push(textBlock(current), textBlock({ period }))
-    return this.send<OverlayCompactionDecision>(
+    return this.send<OverlayCompactionDecision>({ ...MEMORY_CALL, task: 'compaction' },
       [cachedText(overlayCompactionPrompt(this.config.fixedPrompt, config?.fixedPrompt, config?.stylePrompt))],
       content,
       this.compactionOptions(),
@@ -160,7 +136,7 @@ export class AnthropicNarrator implements NarrativeProvider, NarrativeCompactor 
       cachedText(JSON.stringify({ settingOverlay, publicFacts: orderedRecords(facts) }))]
     appendCachedHistory(content, 'publicEntries', entries)
     content.push(textBlock(current), textBlock({ interval }))
-    return this.send<PublicDigestDecision>(
+    return this.send<PublicDigestDecision>({ category: 'public-aux', dataLevel: 'public', task: 'compaction' },
       [cachedText(publicDigestPrompt(config?.stylePrompt))],
       content,
       this.compactionOptions(),
@@ -170,23 +146,24 @@ export class AnthropicNarrator implements NarrativeProvider, NarrativeCompactor 
   /** Nightly contradiction check; the host validates every returned pair (memory/consolidate.ts). */
   async consolidateFacts(request: FactConsolidationRequest): Promise<FactConsolidationDecision> {
     if (this.config.compaction?.enabled === false || !request.facts.length) return {}
-    return this.send<FactConsolidationDecision>(
+    // Mixes several audience groups, so it is handled as private.
+    return this.send<FactConsolidationDecision>({ ...MEMORY_CALL, task: 'compaction' },
       [cachedText(factConsolidationPrompt())],
       [textBlock({ facts: request.facts })],
       this.compactionOptions(),
     )
   }
 
+  /** config.model is resolved into the routing (llm/config.ts) at startup. */
   async analyzeAlter(request: AlterAnalysisRequest, config: AlterSystemConfig): Promise<AlterAnalysisDecision> {
     if (!config.enabled) return { description: '' }
     const { characterName, settingOverlay, recentScripts, ...live } = request
     const content: TextBlock[] = [cachedText(JSON.stringify({ characterName })), cachedText(JSON.stringify({ settingOverlay }))]
     appendCachedHistory(content, 'recentScripts', [...recentScripts].sort((a, b) => a.occurredAt.localeCompare(b.occurredAt)))
     content.push(textBlock(live))
-    const decision = await this.send<AlterAnalysisDecision>(
+    const decision = await this.send<AlterAnalysisDecision>({ ...MEMORY_CALL, task: 'alter' },
       [cachedText(alterAnalysisPrompt(config.prompt))], content, {
-        model: config.model?.trim() || this.config.model, temperature: config.temperature ?? 0.3,
-        maxTokens: config.maxTokens ?? 400, timeout: config.timeout ?? 30_000,
+        temperature: config.temperature ?? 0.3, maxTokens: config.maxTokens ?? 400, timeout: config.timeout ?? 30_000,
       },
     )
     const description = typeof decision.description === 'string' ? decision.description.trim().slice(0, 800) : ''
@@ -196,74 +173,23 @@ export class AnthropicNarrator implements NarrativeProvider, NarrativeCompactor 
 
   /** The name is the only visitor text here and is sent as JSON data, never as instructions. */
   async reviewVisitorName(request: VisitorNameReviewRequest): Promise<VisitorNameReviewDecision> {
-    const decision = await this.send<{ allowed?: unknown; reason?: unknown }>(
-      [cachedText(visitorNamePrompt())], [textBlock(request)], {
-        model: this.config.model, temperature: 0, maxTokens: 200, timeout: 20_000,
-      },
+    // session: the request carries the visitor's raw submitted name.
+    const decision = await this.send<{ allowed?: unknown; reason?: unknown }>({ category: 'public-aux', dataLevel: 'session', task: 'name' },
+      [cachedText(visitorNamePrompt())], [textBlock(request)], { temperature: 0, maxTokens: 200, timeout: 20_000 },
     )
     if (typeof decision.allowed !== 'boolean') throw new Error('访客姓名审查没有返回 allowed。')
     const reason = typeof decision.reason === 'string' ? decision.reason.trim().slice(0, 60) : ''
     return { allowed: decision.allowed, ...(reason ? { reason } : {}) }
   }
 
-  private compactionOptions() {
+  private compactionOptions(): SendOptions {
     const config = this.config.compaction
-    return {
-      model: config?.model?.trim() || this.config.model, temperature: config?.temperature ?? 0.3,
-      maxTokens: config?.maxTokens ?? 2048, timeout: config?.timeout ?? 60_000,
-    }
+    return { temperature: config?.temperature ?? 0.3, maxTokens: config?.maxTokens ?? 2048, timeout: config?.timeout ?? 60_000 }
   }
 
-  private async send<T>(system: TextBlock[], content: Array<TextBlock | ImageBlock>, options: SendOptions): Promise<T> {
-    const response = await this.post(this.body(system, [{ role: 'user', content }], options), options.timeout)
+  private async send<T>(tag: CallTag, system: TextBlock[], content: Array<TextBlock | ImageBlock>, options: SendOptions): Promise<T> {
+    const response = await this.client.send(tag, { system, messages: [{ role: 'user', content }], ...options })
     return parseJsonResponse<T>(finalText(response), 'Anthropic Messages')
-  }
-
-  private body(system: TextBlock[], messages: LoopMessage[], options: SendOptions, tools?: TurnTools, toolChoice?: ToolChoice) {
-    if (!MODEL_NAME_PATTERN.test(options.model)) throw new Error('模型名格式无效。')
-    if (!Number.isInteger(options.maxTokens) || options.maxTokens < 1) throw new Error('maxTokens 必须大于 0。')
-    return {
-      model: options.model,
-      max_tokens: options.maxTokens,
-      temperature: options.temperature,
-      thinking: { type: 'disabled' },
-      ...(tools ? { tools: tools.definitions, tool_choice: toolChoice ?? { type: 'auto' } } : {}),
-      system,
-      messages,
-    }
-  }
-
-  private async post(body: object, timeout: number): Promise<MessagesResponse> {
-    const apiKey = modelApiKey()
-    if (!apiKey) throw new Error('缺少环境变量 LLM_API_KEY。')
-    const endpoint = `${(this.config.baseUrl?.trim() || DEFAULT_MODEL_BASE_URL).replace(/\/+$/, '')}/v1/messages`
-    if (this.dumpRequestsDir) {
-      await mkdir(this.dumpRequestsDir, { recursive: true })
-      await writeFile(join(this.dumpRequestsDir, `${Date.now()}-${++this.dumpCount}.json`), JSON.stringify(body, null, 2))
-    }
-    let response: MessagesResponse
-    try {
-      response = await this.ctx.http.post<MessagesResponse>(endpoint, body, {
-        headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
-        timeout,
-      })
-    } catch (error) {
-      // HTTP errors may contain authentication headers and the full private prompt.
-      const status = (error as { response?: { status?: number } })?.response?.status
-      throw new Error(`模型接口请求失败${status ? `（HTTP ${status}）` : '（网络或超时）'}。`)
-    }
-    this.lastUsage = {
-      input_tokens: response.usage?.input_tokens ?? 0,
-      output_tokens: response.usage?.output_tokens ?? 0,
-      cache_creation_input_tokens: response.usage?.cache_creation_input_tokens ?? 0,
-      cache_read_input_tokens: response.usage?.cache_read_input_tokens ?? 0,
-    }
-    this.logger?.info('模型 token 用量 输入=%d 输出=%d 缓存写入=%d 缓存命中=%d',
-      this.lastUsage.input_tokens, this.lastUsage.output_tokens,
-      this.lastUsage.cache_creation_input_tokens, this.lastUsage.cache_read_input_tokens)
-    if (response.stop_reason === 'max_tokens') throw new Error('模型输出达到 maxTokens，未提交截断结果；请提高输出上限。')
-    if (response.stop_reason === 'refusal') throw new Error('模型拒绝了本轮请求。')
-    return response
   }
 }
 
@@ -292,11 +218,11 @@ export function toolSystemPrompt(notes: string) {
   ].filter(Boolean).join('\n')
 }
 
-export function createNarrator(ctx: Runtime, config: ModelConfig, silentLogs = false, dumpRequestsDir?: string): NarrativeProvider {
-  return new AnthropicNarrator(ctx, config, silentLogs, dumpRequestsDir)
+export function createNarrator(client: LlmClient, config: ModelConfig): NarrativeProvider {
+  return new LlmNarrator(client, config)
 }
-export function createCompactor(ctx: Runtime, config: ModelConfig, silentLogs = false, dumpRequestsDir?: string): NarrativeCompactor {
-  return config.compaction?.enabled === false ? new SilentCompactor() : new AnthropicNarrator(ctx, config, silentLogs, dumpRequestsDir)
+export function createCompactor(client: LlmClient, config: ModelConfig): NarrativeCompactor {
+  return config.compaction?.enabled === false ? new SilentCompactor() : new LlmNarrator(client, config)
 }
 
 /** Four explicit breakpoints; never cache the live clock or the incoming event. */
@@ -340,82 +266,6 @@ export function buildNarrativeMessages(request: NarrativeRequest, config: ModelC
     system: [cachedText(stableSystemPrompt(config.mainPrompt, config.formatPrompt, config.fixedPrompt, config.stylePrompt))],
     content,
   }
-}
-
-/**
- * Generated text can contain fences or explanations. Try a few safe views of
- * the response before treating the request itself as failed: raw text, code
- * fence bodies (including unclosed fences), and balanced JSON values embedded
- * in explanatory prose.  The scanner deliberately respects quoted braces.
- */
-function parseJsonResponse<T>(text: string, source: string): T {
-  const normalized = String(text ?? '')
-    .replace(/^\uFEFF/, '')
-    .replace(/[\u200B-\u200D\u2060]/g, '')
-    .trim()
-  for (const candidate of jsonCandidates(normalized)) {
-    try {
-      const value = JSON.parse(candidate)
-      if (value && typeof value === 'object' && !Array.isArray(value)) return value as T
-    } catch { /* Try the next bounded JSON candidate. */ }
-  }
-  throw new Error(`${source} returned invalid JSON.`)
-}
-
-function jsonCandidates(text: string) {
-  if (!text) return []
-  const candidates = new Set<string>()
-  const add = (value: string) => {
-    const trimmed = value.replace(/^\uFEFF/, '').trim()
-    if (trimmed) candidates.add(trimmed)
-  }
-
-  add(text)
-  const fence = /```(?:json|javascript|js|jsonc)?\s*/ig
-  for (let match = fence.exec(text); match; match = fence.exec(text)) {
-    const bodyStart = match.index + match[0].length
-    const closingFence = text.indexOf('```', bodyStart)
-    add(closingFence < 0 ? text.slice(bodyStart) : text.slice(bodyStart, closingFence))
-  }
-  for (const candidate of [...candidates]) {
-    for (const value of balancedJsonValues(candidate)) add(value)
-  }
-  return [...candidates]
-}
-
-function balancedJsonValues(text: string) {
-  const values: string[] = []
-  for (let start = 0; start < text.length; start++) {
-    const opening = text[start]
-    if (opening !== '{' && opening !== '[') continue
-    const stack = [opening === '{' ? '}' : ']']
-    let inString = false
-    let escaped = false
-    for (let index = start + 1; index < text.length; index++) {
-      const char = text[index]
-      if (inString) {
-        if (escaped) escaped = false
-        else if (char === '\\') escaped = true
-        else if (char === '"') inString = false
-        continue
-      }
-      if (char === '"') {
-        inString = true
-        continue
-      }
-      if (char === '{') stack.push('}')
-      else if (char === '[') stack.push(']')
-      else if (char === '}' || char === ']') {
-        if (stack.at(-1) !== char) break
-        stack.pop()
-        if (!stack.length) {
-          values.push(text.slice(start, index + 1))
-          break
-        }
-      }
-    }
-  }
-  return values
 }
 
 function phaseInstruction(phase: NarrativeRequest['phase']) {

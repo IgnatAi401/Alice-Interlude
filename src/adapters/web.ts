@@ -21,7 +21,7 @@ import type { VisitorNameReviewDecision } from '../types'
  * 和 visitorKey（密码），之后每次请求都带上这一对（密码放请求体或 X-Visitor-Key，只有 EventSource
  * 无法带头部才放查询串），不带一律 401。库里只存密码的哈希；身份号只隔离
  * 访客之间的记忆，任何访客都只有 public 权限。访客模式（guest）只发 g_ 码、不发密码，
- * 闲置 guestIdleMinutes 后作废，记录仍留在库里按 visitorTtlDays 删除。
+ * 闲置 guestIdleMinutes 后作废，记录仍留在库里（visitorTtlDays 大于 0 时按天数删除）。
  * 申请 v_ 码必须带姓名（g_ 码不能取名，固定叫“访客”+ 码的前 6 位），姓名与码绑定并作为发送者名字交给模型；每次设定或修改
  * 都先过本地违禁词库（name-filter.ts），没命中再经模型审查，不合格就不发码、不改名；每月成功修改次数受 renamesPerMonth 限制。
  * 身份能无限申请，所以花钱的限制都不挂在身份上：新身份按 IP 和全站单独限额，消息另有每 IP 每日上限；IPv6 按 /64 计一个 IP。
@@ -50,6 +50,8 @@ export interface WebServerDeps {
   timezone: string
   characterName: string
   visitorTtlDays: number
+  /** A successful rename, for the owner's journal. */
+  renamed?(visitorId: string, name: string): void
 }
 
 interface ChatMessage { id: string; role: 'visitor' | 'alice'; text: string; at: string }
@@ -250,6 +252,7 @@ export class WebServer implements WebEndpoint {
       const month = this.month()
       const update = { name, renameMonth: month, renameCount: (row.renameMonth === month ? row.renameCount ?? 0 : 0) + 1 }
       await this.storage.set(VISITORS, { id: row.id }, update)
+      this.deps.renamed?.(row.id, name)
       json(res, 200, { name, renamesLeft: this.renamesLeft({ ...row, ...update }) })
     } finally {
       this.renaming.delete(row.id)
@@ -318,7 +321,7 @@ export class WebServer implements WebEndpoint {
     const now = new Date()
     if (row?.guest) {
       if (now.getTime() - new Date(row.lastSeenAt).getTime() > this.config.guestIdleMinutes * 60_000) {
-        // The code stops working; its chat and memories stay until visitorTtlDays.
+        // The code stops working; its chat and memories stay (see visitorTtlDays).
         await this.storage.remove(VISITORS, { id: visitorId })
         throw new HttpError(401, 'Guest code expired')
       }
@@ -525,11 +528,11 @@ section{border-top:1px solid var(--line);margin-top:2rem;padding-top:1rem}ul{pad
 function alicePage(deps: WebServerDeps, config: WebConfig, startedAt: Date) {
   const name = escapeHtml(deps.characterName)
   const site = escapeHtml(config.siteUrl)
-  const retention = deps.visitorTtlDays > 0 ? `访客记录保存 ${deps.visitorTtlDays} 天后删除。` : ''
+  const retention = deps.visitorTtlDays > 0 ? `对话会被保存，站长（主人）可以查看；访客记录保存 ${deps.visitorTtlDays} 天后删除。` : ''
   return pageShell(`${deps.characterName} · 接口`, `<h1>${name}</h1><p class="muted">这里是 ${name} 的接口入口，不是聊天页面。</p>
 <p><span class="dot"></span>在线 <span class="muted">· 自 ${escapeHtml(startedAt.toISOString().slice(0, 16).replace('T', ' '))} UTC 起运行</span></p>
 ${site ? `<p>想和她说话，请前往 <a href="${site}">${site.replace(/^https?:\/\//, '')}</a>。</p>` : ''}
-<section><h2>告知</h2><p>对话会被保存，站长可以查看。${retention}</p></section>`)
+<section><h2>告知</h2><p>${retention || '对话会被保存，站长（主人）可以查看。'}</p></section>`)
 }
 
 function rootPage(basePath: string) {

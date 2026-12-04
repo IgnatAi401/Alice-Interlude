@@ -92,13 +92,14 @@ export class Runtime {
   }
 
   http = {
-    post: async <T>(url: string, body: unknown, options: { headers: Record<string, string>; timeout: number }): Promise<T> => {
+    /** redirect 'error' keeps an API key header from following a redirect to another host (S19). */
+    post: async <T>(url: string, body: unknown, options: { headers: Record<string, string>; timeout: number; redirect?: RequestRedirect }): Promise<T> => {
       if (this.stopped) throw new Error('Runtime stopped.')
       const controller = new AbortController()
       this.requests.add(controller)
       const timer = setTimeout(() => controller.abort(), options.timeout)
       try {
-        const response = await fetch(url, { method: 'POST', headers: options.headers, body: JSON.stringify(body), signal: controller.signal })
+        const response = await fetch(url, { method: 'POST', headers: options.headers, body: JSON.stringify(body), signal: controller.signal, redirect: options.redirect })
         if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { response: { status: response.status } })
         return await response.json() as T
       } finally { clearTimeout(timer); this.requests.delete(controller) }

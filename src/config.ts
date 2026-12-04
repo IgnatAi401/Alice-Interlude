@@ -1,6 +1,9 @@
 import { DEFAULT_ALTER_SYSTEM_CONFIG } from './alter'
 import { GroupWillingnessConfig } from './group-willingness'
-import { MODEL_NAME_PATTERN, ModelConfig } from './narrator'
+import { ModelConfig } from './narrator'
+import { MODEL_NAME_PATTERN } from './llm/anthropic'
+import { assertModelBaseUrl, resolveRouting } from './llm/config'
+import type { Routing } from './llm/types'
 import { AgencyConfig, AlterSystemConfig } from './types'
 
 export interface Config {
@@ -22,6 +25,16 @@ export interface Config {
   tools?: ToolsConfig
   /** Public HTTP API for the website (roadmap §5); off by default. */
   web?: WebConfig
+  /** Human-readable archive data/journal/ (roadmap 4.11); on by default, local files only. */
+  journal?: JournalConfig
+  /** Parsed model routing (roadmap 12): from the llm section, or from LLM_* when it is absent. Computed, not a file key. */
+  routing?: Routing
+}
+
+export interface JournalConfig {
+  enabled: boolean
+  /** Relative paths resolve from the working directory. */
+  dir: string
 }
 
 /** On/off is not here: the owner flips it with /web (switches.ts). */
@@ -153,7 +166,7 @@ export interface MemoryConfig {
   consolidateEnabled?: boolean
   /** Story-local HH:MM after which the nightly consolidation runs once per day. */
   consolidateAt?: string
-  /** Visitor records older than this are deleted by consolidation; 0 keeps them. */
+  /** Visitor records older than this are deleted by consolidation; 0 (default) keeps them. */
   visitorTtlDays?: number
   /** Owner chat turns get the latest lines of this many recent visitors in <visitor_notes>; 0 turns it off. */
   visitorDigestLimit?: number
@@ -304,7 +317,7 @@ export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   overlayMonthlyAfterDays: 10, overlayWeeklyWindowDays: 5, overlayMonthlyWindowDays: 10,
   overlayWeeklySummaryCharacters: 1_600, overlayMonthlySummaryCharacters: 2_400,
   publicOwnerProfile: '', publicDigestEnabled: false, publicDigestEntryThreshold: 20,
-  consolidateEnabled: false, consolidateAt: '04:00', visitorTtlDays: 30,
+  consolidateEnabled: false, consolidateAt: '04:00', visitorTtlDays: 0,
   visitorDigestLimit: 5, visitorDigestDays: 3,
 }
 
@@ -374,6 +387,7 @@ export const DEFAULT_CONFIG: Config = {
   web: { port: 8787, basePath: '/alice', serveRootPage: true, siteUrl: 'https://alice.ignat.ai',
     perVisitorPerMinute: 6, perVisitorPerHour: 60, perIpPerMinute: 6, perIpPerHour: 60, turnsPerIpPerDay: 40,
     newVisitorsPerIpPerHour: 5, newVisitorsPerIpPerDay: 10, newVisitorsPerHour: 30, maxStreamsPerVisitor: 3, guestIdleMinutes: 60, renamesPerMonth: 3 },
+  journal: { enabled: true, dir: 'data/journal' },
   logging: { level: 'info', verbosity: 'standard', format: 'layered', colors: true, colorTheme: 'dark', kaomoji: true,
     logScriptPreview: false, logMessageContent: false, dumpRequests: false, previewLength: 500 },
 }
@@ -427,9 +441,18 @@ export function applyModelEnvironment(config: Config, env: NodeJS.ProcessEnv) {
   }
 }
 
+/** The parsed routing; a Config built without resolveConfig falls back to the LLM_* single model. */
+export function configRouting(config: Config): Routing {
+  return config.routing ??= resolveRouting(undefined, {
+    baseUrl: config.model.baseUrl, model: config.model.model, compactionModel: config.model.compaction?.model,
+    alterModel: config.alterSystem?.model, vision: config.model.vision?.enabled === true,
+  }, config.storyDefaults.timezone)
+}
+
 export function resolveConfig(input: unknown, env: NodeJS.ProcessEnv = {}): Config {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('config 必须是对象。')
-  const { memory, ...rest } = input as Record<string, unknown>
+  // llm has free-form provider and model names, so it is validated by llm/config.ts instead of mergeDefaults.
+  const { memory, llm, ...rest } = input as Record<string, unknown>
   const config: Config = mergeDefaults(DEFAULT_CONFIG, rest)
   if (memory !== undefined) {
     config.memory = mergeDefaults({ ...DEFAULT_MEMORY_CONFIG,
@@ -439,21 +462,19 @@ export function resolveConfig(input: unknown, env: NodeJS.ProcessEnv = {}): Conf
   if (config.memory?.consolidateAt !== undefined && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(config.memory.consolidateAt)) throw new Error('memory.consolidateAt 必须是 HH:MM。')
   applyModelEnvironment(config, env)
   try { new Intl.DateTimeFormat('en-US', { timeZone: config.storyDefaults.timezone }) } catch { throw new Error('storyDefaults.timezone 无效。') }
-  for (const model of [config.model.model, config.model.compaction?.model, config.alterSystem?.model]) {
-    if (model?.trim() && !MODEL_NAME_PATTERN.test(model)) throw new Error(`模型名格式无效：${model}`)
-  }
-  if (config.model.baseUrl !== undefined) {
-    let url: URL | undefined
-    try { url = new URL(config.model.baseUrl) } catch {}
-    // Plain http only for a local proxy; the API key must never cross the network unencrypted.
-    const local = url && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
-    if (!url || !(url.protocol === 'https:' || (url.protocol === 'http:' && local))) throw new Error('LLM_BASE_URL 必须是 https 地址。')
+  // Model names and LLM_BASE_URL only feed the legacy route; with an llm section they are unused, so stale values must not block startup.
+  if (llm == null) {
+    for (const model of [config.model.model, config.model.compaction?.model, config.alterSystem?.model]) {
+      if (model?.trim() && !MODEL_NAME_PATTERN.test(model)) throw new Error(`模型名格式无效：${model}`)
+    }
+    if (config.model.baseUrl !== undefined) assertModelBaseUrl(config.model.baseUrl, 'LLM_BASE_URL')
   }
   for (const value of [config.model.mainMaxTokens, config.model.mainTimeout, config.runtime.sweepIntervalMinutes,
     config.model.compaction?.maxTokens, config.model.compaction?.timeout, config.alterSystem?.maxTokens, config.alterSystem?.timeout]) {
     if (!Number.isInteger(value) || value! < 1) throw new Error('token 上限、超时和扫描间隔必须是正整数。')
   }
-  if (!config.model.model.trim()) throw new Error('请填写模型名（环境变量 LLM_MODEL）。')
+  // With an llm section the model names come from there; LLM_MODEL is then optional.
+  if (llm == null && !config.model.model.trim()) throw new Error('请填写模型名（环境变量 LLM_MODEL）。')
   for (const value of [config.model.mainTemperature, config.model.compaction?.temperature, config.alterSystem?.temperature]) {
     if (value! < 0 || value! > 1) throw new Error('temperature 必须在 0 到 1 之间。')
   }
@@ -463,6 +484,7 @@ export function resolveConfig(input: unknown, env: NodeJS.ProcessEnv = {}): Conf
     || !['dark', 'light'].includes(config.logging.colorTheme ?? 'dark')) throw new Error('logging 配置无效。')
   if (config.browser && (!['deferred-only', 'allow-immediate'].includes(config.browser.mode)
     || !['domcontentloaded', 'networkidle2'].includes(config.browser.waitUntil))) throw new Error('browser 配置无效。')
+  if (typeof config.journal!.enabled !== 'boolean' || typeof config.journal!.dir !== 'string' || !config.journal!.dir.trim()) throw new Error('journal.enabled 必须是 true/false，journal.dir 不能为空。')
   const tools = config.tools!
   for (const value of [tools.maxSteps, tools.recall.maxResults, tools.skills.maxChars, tools.exec.timeoutSeconds,
     tools.exec.maxOutputChars, tools.exec.approvalTtlMinutes, tools.exec.maxPending]) {
@@ -501,5 +523,7 @@ export function resolveConfig(input: unknown, env: NodeJS.ProcessEnv = {}): Conf
     if (!/^-[1-9]\d*$/.test(row.groupId) || !['mention-only', 'always'].includes(row.responseMode)) throw new Error('Telegram 群配置无效。')
     return row
   })
+  if (llm != null) config.routing = resolveRouting(llm, { model: config.model.model, vision: false }, config.storyDefaults.timezone)
+  configRouting(config)
   return config
 }

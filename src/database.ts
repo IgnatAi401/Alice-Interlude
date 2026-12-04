@@ -1,4 +1,4 @@
-import { DatabaseSync, SQLInputValue } from 'node:sqlite'
+import { backup, DatabaseSync, SQLInputValue } from 'node:sqlite'
 
 const TABLES: Record<string, boolean> = {
   interlude_story: false, interlude_participant: false,
@@ -6,6 +6,8 @@ const TABLES: Record<string, boolean> = {
   interlude_scene: true, interlude_arc: true, interlude_fact: true,
   interlude_state_patch: true, interlude_overlay_snapshot: true, interlude_web_observation: true,
   interlude_approval: true, interlude_web_message: true, interlude_web_visitor: false,
+  // Model request bookkeeping (roadmap 12.7): no content, not a memory table.
+  interlude_model_usage: true,
 }
 
 type Row = Record<string, any>
@@ -149,5 +151,12 @@ export class Storage {
 
   getMeta(key: string) { return this.db.prepare('SELECT value FROM runtime_meta WHERE key = ?').get(key)?.value as string | undefined }
   setMeta(key: string, value: string) { this.db.prepare('INSERT INTO runtime_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value) }
+  /** Main database file size (page_count × page_size; the WAL is not counted). */
+  sizeBytes() {
+    const row = this.db.prepare('SELECT page_count * page_size AS size FROM pragma_page_count(), pragma_page_size()').get()
+    return Number(row?.size ?? 0)
+  }
+  /** Online copy of the live database (safe under WAL while writes continue). */
+  async backup(path: string) { await backup(this.db, path) }
   close() { this.db.close() }
 }

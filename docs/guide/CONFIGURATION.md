@@ -67,6 +67,16 @@ telegram:
 
 视觉通过 `model.vision.enabled` 开关，图片采用 Anthropic 原生 base64 格式。
 
+### 多模型路由（`llm` 段，试用）
+
+不写 `llm` 段时一切照旧。写了之后，模型地址、key、模型名和识图改由它决定，`LLM_*` 中的这几项不再生效（温度、输出上限、超时仍按 `model` 与 `LLM_MAX_TOKENS` 等）。完整示例见 `config.example.yaml`。
+
+- `providers`：每个服务一项。`protocol` 为 `anthropic`（Anthropic、DeepSeek）或 `gemini`；`keyEnv` 写存放 key 的环境变量名（key 本身只放 `.env`）；`dataPolicy` 是这个服务最多能收哪一级数据：`public`（只有公开摘要）、`session`（访客、群聊原话）、`private`（主人私聊与后台）。
+- `models`：每个模型一项。`thinking` 在 anthropic 协议只能是 `off`，gemini 可写 `off`、`minimal`、`low`、`medium`、`high` 或 `default`（Gemini 2.x 按 `thinkingTokens` 换成思考预算，`off` 为 0，`gemini-2.5-pro` 不能 `off`；Gemini 3 及以后不能关闭思考，`off` 按最低档 `minimal` 发送）；只有 anthropic 协议能设 `tools: true`；`images: true` 才会收图片；`price` 按日期列出每百万 token 美元价格，用于记账。
+- `routes`：`owner-chat`、`visitor-chat`、`background`、`memory`、`public-aux` 五类调用各自的候选顺序。
+
+目前（阶段 12a）每类调用只用第一个满足数据级别和能力的候选，带 `when` 的候选暂不使用，请求失败不会换模型；`budget`、`dailyRequests`、`turn` 只做校验，阶段 12b 才生效。改完先在主人私聊发 `/route` 看每类选中了谁，再 `/route probe` 确认每个模型可用。
+
 ## 生活、记忆和日志
 
 - `runtime.userMessageDebounceSeconds`：等待短时连续消息，默认 2 秒。
@@ -80,7 +90,11 @@ telegram:
 - `memory.visitorDigestLimit`：主人私聊时附上最近活跃的几位访客（其他私聊、群聊、网站）各自最后 4 句对话，让你可以问 Alice“最近谁来过”，默认 5 位，`0` 关闭；只看 `memory.visitorDigestDays`（默认 3）天内活跃过的。附了这些内容的回合，Alice 记下的事实都按私密处理。
 - `memory.publicDigestEnabled`：默认 `false`。开启后，后台会只用公开条目和公开事实另外生成一份场景摘要、剧情弧、continuity 和氛围描述，给非主人聊天使用（关闭时这些聊天看不到这几项）。每次生成是一次额外的压缩模型调用。可用 `/interlude.context.public` 检查生成结果。
 - `memory.publicDigestEntryThreshold`：公开版每积累多少条新的公开条目刷新一次，默认 20；第一次只要 3 条。
-- `memory.consolidateEnabled`：默认 `false`。开启后每天在故事时区的 `memory.consolidateAt`（默认 `04:00`）之后整理一次记忆：合并近似重复的长期事实；让被更新事实推翻的旧事实失效（一次压缩模型调用）；把超过 `memory.visitorTtlDays`（默认 30 天，`0` 为永不过期）的访客记录替换为占位符。访客包括主人以外的所有 Telegram 私聊和群聊。过期删除无法恢复，开启前请确认保留天数。Mac 在设定时间休眠时，醒来后的下一次后台检查会补做。
+- `memory.consolidateEnabled`：默认 `false`。开启后每天在故事时区的 `memory.consolidateAt`（默认 `04:00`）之后整理一次记忆：合并近似重复的长期事实；让被更新事实推翻的旧事实失效（一次压缩模型调用）；把超过 `memory.visitorTtlDays`（默认 `0`，永不过期）的访客记录替换为占位符，并按剩余记录重建这些访客的 journal 文件（全部过期的文件直接删除，`archive/` 不处理）。访客包括主人以外的所有 Telegram 私聊和群聊。过期删除无法恢复；以后把天数改成大于 0，已有的旧记录也会按天数删除，开启前请确认。按访客删除用 `/visitor_forget`。Mac 在设定时间休眠时，醒来后的下一次后台检查会补做。
+- `journal.enabled`：默认 `true`。在 `journal.dir`（默认 `data/journal/`）写人可读的 Markdown 档案，只存在本机，不经任何接口提供，也不进模型上下文：
+  - `visitors/`：每个访客（网站、其他私聊、群聊）一个文件，逐条记录双方实际发出的消息和改名；访客模式的文件名用码的哈希，不含码本身；消息里像访客码、密码的片段显示为 `[已遮蔽]`。`INDEX.md` 是访客列表。文件丢了可用 `/journal_rebuild <标识>` 从数据库重建。
+  - `story/<年-月>.md`：剧情概要，追加每次生成的场景摘要、剧情弧摘要和每天第一次后台推进时的状态。只追加，**不能重建**。主人私聊不逐句记录，只出现在场景摘要里。
+  - `/purge_all`、`/database_clear` 会把 journal 自己的文件（`visitors/`、`story/`、索引）移到 `archive/<时间>/`，不直接删除；目录里的其他文件不动。
 - `agency`：日程、隐私、设备和主动联系间隔。[设计说明](../design/AGENCY_WINDOW.md)
 - `alterSystem`：短期氛围惯性。[设计说明](../design/ALTER_SYSTEM.md)
 - `logging.level`：`silent/error/warn/info/debug`；正文预览默认关闭。
@@ -132,7 +146,7 @@ web:
   - 这些计数都在内存里，重启后清零。另有固定的输错限制：同一 IP 每小时最多输错 20 次、同一个码每小时最多被输错 10 次，超过后返回 429（正确的密码也要等）。
 - `guestIdleMinutes`：访客码闲置多少分钟后作废，默认 60。
 - `renamesPerMonth`：每个身份每月（按故事时区的自然月）最多改名几次，默认 3；`0` 表示不能改名。
-- 同时开启 `memory.consolidateEnabled`，访客记录（含作废访客码留下的记录）、网页聊天记录和闲置的身份号才会按 `memory.visitorTtlDays`（默认 30 天）删除，与说明页告知一致。
+- 访客记录（含作废访客码留下的记录）和网页聊天记录默认长期保存，说明页告知为“对话会被保存，站长（主人）可以查看”。只有把 `memory.visitorTtlDays` 设为大于 0 并开启 `memory.consolidateEnabled`，才会按天数删除（说明页随之显示天数）。删除单个访客用 `/visitor_forget`。
 - 每日轮数上限：所有非主人回合（网站访客、其他私聊、群聊发言）每天共用一个上限，默认 200，按故事时区零点重置；主人不受限。上限不在配置文件里，用 `/quota 300` 随时修改。用完后网站返回 429，响应体带 `code: "daily_limit"`、一句角色化的 `reply` 和 `Retry-After`（秒，到次日零点）。
 
 ### 怎么调用
@@ -140,7 +154,7 @@ web:
 先用 `POST /api/visitor` 申请身份码，再带着它发消息；不带身份码的请求一律返回 401。两种身份：
 
 - **正式身份**：身份码 `v_` + 8 位（如 `v_K7M2Q9XP`）和 8 位密码（如 `4HNW8T3R`），调用方自己保存，以后可手输找回对话。只用大写字母和数字、去掉了易混的 `0 O 1 I L`，输入不分大小写。
-- **访客模式**：申请时带 `"guest": true`，只发访客码 `g_` + 22 位，不要密码。闲置超过 `guestIdleMinutes`（默认 1 小时）就作废，之后用它会返回 401 `Guest code expired`；它留下的聊天和记忆不再对应任何码，仍保存在服务器上（只有主人能看到），按 `visitorTtlDays` 删除。
+- **访客模式**：申请时带 `"guest": true`，只发访客码 `g_` + 22 位，不要密码。闲置超过 `guestIdleMinutes`（默认 1 小时）就作废，之后用它会返回 401 `Guest code expired`；它留下的聊天和记忆不再对应任何码，仍保存在服务器上（只有主人能看到）。
 
 **姓名**：申请正式身份必须带 `name`（1–24 字），它与码绑定，Alice 会把它当作对方的名字。起名和改名先过内置词库，能确定的直接给结论；其余由模型审查。单纯的粗口名（如“傻逼”“SB”）可以用，有针对性的辱骂（“小明是傻逼”“你傻逼”、骂 Alice 或某个群体）不行；“妈妈”“主人”这类占便宜的称呼、冒充 Alice 或管理员的名字会被拒绝（422，`code: "name_rejected"`，带 `reason`），此时不发码、不改名；审查服务出错返回 503（`code: "name_review_unavailable"`）。访客模式不能取名，固定叫“访客”+ 访客码的前 6 位（如 `访客AbC1x2`），带 `name` 申请返回 400、调 `/api/name` 返回 403（`code: "guest_no_name"`）。改名每月有次数上限，超过返回 429（`code: "rename_limit"`）；被拒绝的尝试不计次数，但和发消息共用限流。
 

@@ -1,11 +1,15 @@
 import { activeAgencyWindow, evaluateAgencyCapacity, normalizeAgencyWindowDraft, normalizeProactiveContact, proactiveCandidateFingerprint, proactiveRecheckAt, resolveAgencyConfig } from './agency'
 import { AlterTurnResult, advanceAlterSystem, alterAnalysisCoolingDown, calculateAlterThreshold, completeAlterAnalysis, emotionalOffsetForPrompt, normalizeAlterSystemState, resolveAlterSystemConfig } from './alter'
-import { BlindModeConfig, Config, DEFAULT_CONFIG, DEFAULT_MEMORY_CONFIG, ToolsConfig, GroupChatRule, MemoryConfig, SharedStoryConfig, UrgeConfig, resolveBlindModeConfig } from './config'
+import { BlindModeConfig, Config, configRouting, DEFAULT_CONFIG, DEFAULT_MEMORY_CONFIG, ToolsConfig, GroupChatRule, MemoryConfig, SharedStoryConfig, UrgeConfig, resolveBlindModeConfig } from './config'
 import { automaticDeliveryFromPayload, consequenceExpiresAt, consequenceStrength, followUpExpiresAt, hasCompactionEvidence, hasRequiredNarrativeScript, inferredFollowUpCommitment, interactionPromisesFollowUp, isActiveConsequence, isActiveConsequenceDraft, isAutomaticNarrativePhase, mergeDeliverySummary, normalizeDecision, normalizeFollowUpSummary, normalizeGroupVisibleReply, normalizeIntentUpdates, normalizeInteraction, normalizeScenePresenceDrafts, requiresVisibleReplyRecovery, visibleReplyMode } from './decision'
 import { GroupWillingnessState, consumeGroupWillingness, evaluateGroupWillingness } from './group-willingness'
 import { formatLayeredLog, phaseLabel, renderLogMessage } from './logging'
 import { createFactQuery, groupOverlayPatches, groupOverlaySnapshots, limitEntriesByCharacters, mergeNote, normalizeMajorEvents, patchClaimsMatch, publicSettingOverlay, resolveParticipantId, statePatchEvidence } from './memory-helpers'
-import { createCompactor, createNarrator, hasAnthropicCredentials } from './narrator'
+import { createCompactor, createNarrator } from './narrator'
+import { LlmClient } from './llm/client'
+import { missingKeyEnv } from './llm/config'
+import { UsageLedger } from './llm/usage'
+import type { CallTag } from './llm/types'
 import { Logger, Runtime, MessageSession as Session, Time } from './runtime'
 import { urgeIntervalMinutes, urgeRhythm, urgeUserMessage } from './urge'
 import { AutoAdvanceConfig, activeRestWindow, clockMinutes, automaticIntervalMinutes, groupDueIntents, normalizeFollowUpMinutes, scheduleConversationFollowUps } from './schedule'
@@ -33,6 +37,7 @@ import type { TelegramCallback } from './adapters/telegram-private'
 import type { WebEndpoint } from './adapters/web'
 import { RuntimeSwitches } from './switches'
 import { DailyQuota } from './router/quota'
+import { Journal, type JournalLine } from './journal/journal'
 import { randomUUID } from 'node:crypto'
 
 interface BufferedUserMessage {
@@ -114,6 +119,8 @@ export interface StoryStartReadiness {
 export class InterludeService {
   private narrator: NarrativeProvider
   private compactor: NarrativeCompactor
+  /** Model routing, sending and bookkeeping (roadmap 12); /route reads it. */
+  readonly llm: LlmClient
   /**
    * 同一故事的用户消息、到期意图和后台压缩必须串行。否则“用户新消息
    * 取消旧延迟回复”可能与定时发送同时发生，造成过期消息仍被发出。
@@ -158,9 +165,14 @@ export class InterludeService {
   private compactionSweepRunning = false
   private blindModeHealthIssue = false
 
+  readonly journal: Journal
+
   constructor(public ctx: Runtime, public config: Config,
     private readonly telegramEnvironment: TelegramEnvironment = readTelegramEnvironment()) {
     this.serviceLogger = ctx.logger('interlude')
+    const journalConfig = config.journal ?? DEFAULT_CONFIG.journal!
+    this.journal = new Journal({ dir: resolve(journalConfig.dir), enabled: journalConfig.enabled, timezone: config.storyDefaults.timezone,
+      warn: message => this.reportStandalone('warn', '%s', message) })
     this.switches = new RuntimeSwitches(ctx.database)
     this.quota = new DailyQuota(ctx.database, () => this.config.storyDefaults.timezone)
     this.store = new MemoryStore({
@@ -200,12 +212,13 @@ export class InterludeService {
     const dumpRequestsDir = config.logging.dumpRequests && config.logging.verbosity === 'diagnostic'
       ? resolve('data/debug/requests')
       : undefined
-    this.narrator = createNarrator(ctx, config.model, silentModelLogs, dumpRequestsDir)
-    this.compactor = createCompactor(ctx, config.model, silentModelLogs, dumpRequestsDir)
+    this.llm = new LlmClient(ctx, configRouting(config), { ledger: new UsageLedger(ctx.database), dumpRequestsDir, silentLogs: silentModelLogs })
+    this.narrator = createNarrator(this.llm, config.model)
+    this.compactor = createCompactor(this.llm, config.model)
     // Start scheduling after construction finishes.
     ctx.setTimeout(() => this.startBackgroundTasks(), 0)
     this.reportStandaloneOperation('summary', 'info', '服务已就绪')
-    this.reportStandaloneOperation('summary', 'info', '服务初始化完成 模型=%s 自动推进=%s', hasAnthropicCredentials(config.model) ? '已配置' : '未配置', this.autoAdvanceConfig.enabled)
+    this.reportStandaloneOperation('summary', 'info', '服务初始化完成 模型=%s 自动推进=%s', missingKeyEnv(this.llm.routing).length ? '未配置' : '已配置', this.autoAdvanceConfig.enabled)
   }
 
   private startBackgroundTasks() {
@@ -304,6 +317,28 @@ export class InterludeService {
    */
   private sourceAudience(participant?: InterludeParticipant | null): Audience {
     return !participant || this.isOwnerParticipant(participant) ? 'private' : visitorAudience(participantKeyOf(participant))
+  }
+
+  /** journal 只逐条记录访客（非主人）实际收发的消息；主人私聊只以场景摘要出现（roadmap 4.11）。 */
+  private journalMessage(story: InterludeStory, participant: InterludeParticipant | undefined, fromVisitor: boolean, text: string, at: Date) {
+    if (!participant || this.sourceAudience(participant) === 'private') return
+    const name = participant.displayName || participant.userId
+    this.journal.message(participantKeyOf(participant), name, { at, speaker: fromVisitor ? name : story.setting.character.name, text })
+  }
+
+  /** First background advance of each story-local day adds one status line to the story journal. */
+  private journalDailyStatus(story: InterludeStory, state: StoryState, now: Date) {
+    const current = state.continuitySnapshot?.current?.trim()
+    if (!current || !this.journal.enabled) return
+    const key = `journal.status:${story.id}`, today = calendarDayKey(now, story.setting.timezone)
+    if (this.ctx.database.getMeta(key) === today) return
+    this.ctx.database.setMeta(key, today)
+    this.journal.story('今日状态', current, now)
+  }
+
+  /** Website rename, recorded in that visitor's journal file. */
+  journalRename(visitorId: string, name: string) {
+    this.journal.rename(`web:${visitorId}`, name, new Date())
   }
 
   /**
@@ -416,7 +451,8 @@ export class InterludeService {
     if (!setting.character.name.trim()) blockers.push('storyDefaults.characterName 为空。')
     if (!setting.character.profile.trim()) blockers.push('storyDefaults.characterProfile 尚未填写。')
     try { new Intl.DateTimeFormat('en-US', { timeZone: setting.timezone }) } catch { blockers.push(`时区无效：${setting.timezone}`) }
-    if (!hasAnthropicCredentials(this.config.model)) blockers.push('请配置环境变量 LLM_API_KEY 和 LLM_MODEL。')
+    const missingKeys = missingKeyEnv(this.llm.routing)
+    if (missingKeys.length) blockers.push(`请配置环境变量 ${missingKeys.join('、')}。`)
     if (!setting.perspective.trim()) warnings.push('Perspective 尚未填写；主角将仅使用 Canon 与已有 Overlay。')
     if (!setting.world.trim()) warnings.push('world 尚未填写；建议在 config.yaml 补充现实边界与地点背景。')
     const existing = await this.findStory(session)
@@ -678,6 +714,95 @@ export class InterludeService {
     return { audience, entries: entries.reverse(), facts }
   }
 
+  /** Clearing the story keeps the old journal under archive/ (failure only warns; the purge still runs). */
+  private async archiveJournal() {
+    try {
+      const archived = await this.journal.archive()
+      if (archived) this.reportStandalone('info', 'journal 已归档到 %s', archived)
+    } catch (error) {
+      this.reportStandalone('warn', 'journal 归档失败 错误=%s', error)
+    }
+  }
+
+  /**
+   * /visitor.forget (roadmap 4.12): the visitor's script entries, facts, old
+   * memories and setting proposals become placeholders (as in expiry), its
+   * pending intents are cancelled, website transcript rows and the journal
+   * file are deleted. The website identity itself stays usable.
+   */
+  async forgetVisitor(storyId: string, key: string) {
+    const visitorKey = key.trim().replace(/^visitor:/, '')
+    const audience = visitorAudience(visitorKey)
+    if (audience === 'private') return undefined
+    this.invalidateBufferedNarratives(storyId)
+    const now = new Date()
+    const placeholder = '[主人已删除访客记录]'
+    const targets = [
+      { table: 'interlude_script_entry', patch: { kind: 'redacted', actor: 'system', content: placeholder, metadata: { redacted: true } } },
+      { table: 'interlude_fact', patch: { status: 'superseded', content: placeholder, updatedAt: now } },
+      { table: 'interlude_memory', patch: { status: 'deleted', content: placeholder, updatedAt: now } },
+      { table: 'interlude_state_patch', patch: { status: 'rejected', proposedValue: placeholder, evidence: '', updatedAt: now } },
+    ] as const
+    let removed = 0
+    await this.serial(storyId, async () => {
+      for (const { table, patch } of targets) {
+        const ids = (await this.store.rows(OWNER_VIEWER, table, { storyId, audience })).filter(row => (row.content ?? row.proposedValue) !== placeholder).map(row => row.id)
+        if (ids.length) await this.dbSet(table, { id: { $in: ids } }, patch)
+        removed += ids.length
+      }
+      const participant = (await this.participants(storyId, true)).find(item => participantKeyOf(item) === visitorKey)
+      if (participant) await this.dbSet('interlude_intent', { storyId, participantId: participant.id, status: 'pending' }, { status: 'cancelled', summary: placeholder, updatedAt: now })
+    })
+    const webId = visitorKey.startsWith('web:') ? visitorKey.slice(4) : undefined
+    const messages = webId ? await this.dbWrite(async () => (await this.ctx.database.remove('interlude_web_message', { visitorId: webId })).removed) : 0
+    await this.journal.forget(visitorKey)
+    return { audience, removed, messages }
+  }
+
+  /** /journal.rebuild: website visitors from the full transcript table, Telegram chats from their script entries. */
+  async rebuildVisitorJournal(storyId: string, key: string) {
+    const visitorKey = key.trim().replace(/^visitor:/, '')
+    const audience = visitorAudience(visitorKey)
+    if (audience === 'private' || !this.journal.enabled) return undefined
+    const story = await this.getStory(storyId)
+    const character = story.setting.character.name
+    const participant = (await this.participants(storyId, true)).find(item => participantKeyOf(item) === visitorKey)
+    let name = participant?.displayName || visitorKey
+    let lines: JournalLine[]
+    if (visitorKey.startsWith('web:')) {
+      const visitorId = visitorKey.slice(4)
+      const identity = (await this.dbGet('interlude_web_visitor', { id: visitorId }))[0] as { name?: string } | undefined
+      if (identity?.name) name = identity.name
+      const rows = await this.dbGet('interlude_web_message', { visitorId }, { sort: { id: 'asc' } }) as Array<{ role: string; text: string; createdAt: Date | string }>
+      lines = rows.map(row => ({ at: toDate(row.createdAt) ?? new Date(0), speaker: row.role === 'alice' ? character : name, text: row.text }))
+    } else {
+      const group = visitorKey.startsWith('tg-group:')
+      if (group) name = `群 ${visitorKey.slice('tg-group:'.length)}`
+      const kinds = ['user-message', 'character-message', 'group-message', 'character-group-message']
+      const entries = await this.store.rows<ScriptEntry>(OWNER_VIEWER, 'interlude_script_entry', { storyId, audience, kind: { $in: kinds } }, { sort: { occurredAt: 'asc' } })
+      // A partly delivered group reply keeps its sent segments; anything else pending/failed never arrived.
+      lines = entries.flatMap(entry => {
+        const at = entry.occurredAt
+        if (entry.actor === 'user') return [{ at, speaker: String(entry.metadata?.senderName ?? name), text: entry.content }]
+        const partial = entry.metadata?.deliveredSegments
+        if (Array.isArray(partial)) return partial.map(text => ({ at, speaker: character, text: String(text) }))
+        return ['pending', 'failed'].includes(entry.delivery ?? '') ? [] : [{ at, speaker: character, text: entry.content }]
+      })
+    }
+    await this.journal.rebuild(visitorKey, name, lines)
+    return { key: visitorKey, count: lines.length }
+  }
+
+  /** /doctor: database size (main file, WAL excluded) and visitor counts. */
+  async storageStats() {
+    const participants = await this.participants((await this.getCanonicalStory())?.id ?? '', true).catch(() => [] as InterludeParticipant[])
+    return {
+      bytes: this.ctx.database.sizeBytes(),
+      visitors: participants.filter(participant => this.sourceAudience(participant) !== 'private').length,
+      webIdentities: (await this.dbGet('interlude_web_visitor', {})).length,
+    }
+  }
+
   async cancelAdminIntent(storyId: string, id: number) {
     const intent = (await this.dbGet('interlude_intent', { id, storyId, status: 'pending' }))[0]
     if (!intent) return false
@@ -774,6 +899,7 @@ export class InterludeService {
     const all = await this.dbGet('interlude_story', {}, { sort: { updatedAt: 'desc' } })
     const active = all.filter(story => story.status === 'active')
     if (!active.length) return undefined
+    await this.archiveJournal()
     const canonical = (preferredStoryId && active.find(story => story.id === preferredStoryId)) ?? active[0]
     for (const story of all) await this.purgeAllStoryData(story.id)
     const now = new Date()
@@ -792,6 +918,7 @@ export class InterludeService {
     this.databaseResetting = true
     this.invalidateBufferedNarratives()
     try {
+    await this.archiveJournal()
     const tables = [
       'interlude_script_entry', 'interlude_memory', 'interlude_intent',
       'interlude_scene', 'interlude_arc', 'interlude_fact', 'interlude_state_patch', 'interlude_overlay_snapshot', 'interlude_web_observation',
@@ -917,6 +1044,7 @@ export class InterludeService {
         occurredAt: now.toISOString(),
         metadata: { groupId, senderId, senderName, channelId: session.channelId },
       }, now, '', groupAudience(groupId))
+      this.journal.message(groupParticipantKey(groupId), `群 ${normalizeGroupId(groupId)}`, { at: now, speaker: senderName, text: session.content })
       await this.pauseAutomaticAdvanceAfterUserMessage(current.id, now)
     })
     this.bufferGroupMessage(story, rule, session, { senderId, senderName, content: session.content, occurredAt: now, direction: 'user' }, mentionedBot, quotedBot)
@@ -983,6 +1111,7 @@ export class InterludeService {
           ...(userInput.voice.detected ? { voice: userInput.voice } : {}),
         },
       }, now, incomingParticipant.id, this.sourceAudience(incomingParticipant))
+      this.journalMessage(current, incomingParticipant, true, userInput.content, now)
       // Messages are persisted at arrival. The model request itself is
       // debounced below, so a burst can become one coherent writing turn.
       await this.pauseAutomaticAdvanceAfterUserMessage(current.id, now, true)
@@ -991,7 +1120,7 @@ export class InterludeService {
     if (!accepted) return false
     this.bufferUserNarrative(accepted.story, accepted.participant, event.reply, accepted.now, accepted.superseded, userInput.content, userInput.sources)
     if (userInput.sources.length) {
-      this.reportOperation('standard', 'info', accepted.story, 'user-message', '当前事件包含图片附件 数量=%d 原生识图=%s', userInput.sources.length, this.config.model.vision?.enabled ? '开启' : '关闭')
+      this.reportOperation('standard', 'info', accepted.story, 'user-message', '当前事件包含图片附件 数量=%d 原生识图=%s', userInput.sources.length, this.llm.routing.vision ? '开启' : '关闭')
     }
     if (userInput.voice.detected) {
       this.reportOperation('standard', 'info', accepted.story, 'user-message', '当前事件包含语音 消息段=%d 转写=%s', userInput.voice.detected, userInput.voice.transcribed ? '完成' : '未完成')
@@ -1091,24 +1220,30 @@ export class InterludeService {
       const userMessage = batch.map((message, index) => `[群聊连续消息 ${index + 1}，发送者 ${message.senderId}]\n${message.content}`).join('\n\n')
       const { decision, succeeded } = await this.tryDecide(snapshot.story, null, 'user-message', snapshot.from, snapshot.now, userMessage, [], [], groupContext)
       const result = await this.serial(story.id, async () => {
-        if (this.databaseResetting || !succeeded) return { content: '', messages: [] as OutgoingMessageDraft[] }
+        if (this.databaseResetting || !succeeded) return { content: '', messages: [] as OutgoingMessageDraft[], entry: undefined as ScriptEntry | undefined }
         const current = await this.getStory(story.id)
         const messages = await this.persistDecision(current, null, decision, snapshot.from, snapshot.now, false, 'user-message', [], groupAudience(turn.groupId))
         const content = normalizeGroupVisibleReply(decision.groupReply, decision.interaction, this.config.runtime.maxMessageCharacters)
-        if (content) {
-          await this.appendEntry(current.id, {
-            kind: 'character-group-message', actor: 'character', content,
-            occurredAt: snapshot.now.toISOString(),
-            metadata: { groupId: turn.groupId, channelId: turn.channelId },
-          }, snapshot.now, '', groupAudience(turn.groupId))
-        }
+        // Written as pending before the send; the outcome is recorded below so /journal.rebuild only replays what arrived.
+        const entry = content ? await this.appendEntry(current.id, {
+          kind: 'character-group-message', actor: 'character', content,
+          occurredAt: snapshot.now.toISOString(),
+          metadata: { groupId: turn.groupId, channelId: turn.channelId }, delivery: 'pending',
+        }, snapshot.now, '', groupAudience(turn.groupId)) : undefined
         await this.dbSet('interlude_story', { id: current.id }, { cursorAt: snapshot.now, updatedAt: new Date() })
         if (succeeded) await this.scheduleConversationFollowUpsAfterTurn(current.id, snapshot.now, decision.interaction)
-        return { content, messages }
+        return { content, messages, entry }
       })
       if (result.content) {
         this.groupWillingness.set(key, consumeGroupWillingness(this.groupWillingness.get(key), turn.rule.willingness, Date.now()))
-        await this.sendGroupMessage(snapshot.story, turn.channelId, result.content)
+        const { sent, total } = await this.sendGroupMessage(snapshot.story, turn.channelId, result.content)
+        if (result.entry) {
+          const complete = total > 0 && sent.length === total
+          await this.dbSet('interlude_script_entry', { id: result.entry.id }, {
+            delivery: complete ? 'sent' : 'failed',
+            ...(!complete && sent.length ? { metadata: { ...result.entry.metadata, deliveredSegments: sent } } : {}),
+          })
+        }
       }
       this.scheduleCompaction(story.id)
     } catch (error) {
@@ -1143,18 +1278,25 @@ export class InterludeService {
     return !!latest && Date.now() - latest.occurredAt.getTime() < cooldownSeconds * Time.second
   }
 
+  /** Returns the segments that actually reached Telegram, out of how many were attempted. */
   private async sendGroupMessage(story: InterludeStory, channelId: string, content: string) {
-    if (!this.canHandleStory(story) || !this.groupRule(channelId)) return
+    const sent: string[] = []
+    if (!this.canHandleStory(story) || !this.groupRule(channelId)) return { sent, total: 0 }
     const bot = this.ctx.bots.find(item => String(item.selfId) === String(story.selfId)
       && item.platform === 'telegram')
     if (!bot) {
       this.report('warn', story, 'user-message', '没有可用机器人账号投递群消息 群频道=%s', channelId)
-      return
+      return { sent, total: 0 }
     }
-    for (const segment of this.splitOutgoingMessage(content)) {
-      try { await bot.sendMessage(channelId, segment) }
-      catch (error) { this.report('warn', story, 'user-message', '群消息投递失败 群频道=%s 错误=%s', channelId, error) }
+    const segments = this.splitOutgoingMessage(content)
+    for (const segment of segments) {
+      try {
+        await bot.sendMessage(channelId, segment)
+        sent.push(segment)
+        this.journal.message(groupParticipantKey(channelId), `群 ${normalizeGroupId(channelId)}`, { at: new Date(), speaker: story.setting.character.name, text: segment })
+      } catch (error) { this.report('warn', story, 'user-message', '群消息投递失败 群频道=%s 错误=%s', channelId, error) }
     }
+    return { sent, total: segments.length }
   }
 
   /**
@@ -1212,7 +1354,7 @@ export class InterludeService {
   }
 
   private async loadNativeImages(story: InterludeStory, sources: string[]): Promise<NarrativeImage[]> {
-    if (!this.config.model.vision?.enabled || !sources.length) return []
+    if (!this.llm.routing.vision || !sources.length) return []
     const images: NarrativeImage[] = []
     for (const [index, source] of sources.slice(0, 3).entries()) {
       try {
@@ -1759,7 +1901,18 @@ export class InterludeService {
         publicOverlay: await this.publicOverlay(story.id),
       })
     // persistDecision keeps everything written by a turn that read visitor records private.
-    return { decision: await this.narrator.decide(request, tools), sawVisitorRecords: !!request.visitorNotes?.length }
+    return { decision: await this.narrator.decide(request, tools, this.callTag(viewer, participant, phase)), sawVisitorRecords: !!request.visitorNotes?.length }
+  }
+
+  /**
+   * Category and outbound data level of a narrative turn (roadmap 12.3, S18), from the viewer the
+   * context was built for: a non-owner turn carries one visitor's or group's data; an owner turn
+   * with a participant is the owner's chat or a due intent bound to it; the rest is background.
+   */
+  private callTag(viewer: Viewer, participant: InterludeParticipant | null, phase: NarrativeRequest['phase']): Pick<CallTag, 'category' | 'dataLevel'> {
+    if (viewer.tier !== 'owner') return { category: 'visitor-chat', dataLevel: 'session' }
+    if (participant && (phase === 'user-message' || phase === 'intent-due')) return { category: 'owner-chat', dataLevel: 'private' }
+    return { category: 'background', dataLevel: 'private' }
   }
 
   /** Recent visitor lines for an owner chat turn (roadmap §4.7); background and other chats get none. */
@@ -2192,6 +2345,7 @@ export class InterludeService {
         }
       }
       await this.dbSet('interlude_story', { id: story.id }, { state: nextState, updatedAt: now })
+      if (phase === 'advance') this.journalDailyStatus(story, nextState, now)
       if (alterTurn?.thresholdReached) this.scheduleAlterAnalysis(story.id, phase, participant?.id)
     }
 
@@ -3016,12 +3170,14 @@ export class InterludeService {
           // Stored in the visitor's transcript first, so an offline visitor gets it from /api/history.
           await this.webTransport!.send(target.userId, message.content)
           delivered.push(message)
+          this.journalMessage(story, target, false, message.content, new Date())
           if (message.automaticDelivery) await this.recordAutomaticDelivery(story.id, target.id, message.automaticDelivery, new Date())
           continue
         }
         if (reply && current?.id === target.id) {
           await reply.send(message.content)
           delivered.push(message)
+          this.journalMessage(story, target, false, message.content, new Date())
           if (message.automaticDelivery) await this.recordAutomaticDelivery(story.id, target.id, message.automaticDelivery, new Date())
           continue
         }
@@ -3033,6 +3189,7 @@ export class InterludeService {
         }
         await bot.sendMessage(target.channelId, message.content)
         delivered.push(message)
+        this.journalMessage(story, target, false, message.content, new Date())
         if (message.automaticDelivery) await this.recordAutomaticDelivery(story.id, target.id, message.automaticDelivery, new Date())
       } catch (error) {
           this.report('warn', story, 'intent-due', '消息投递失败 参与者=%s 错误=%s', target.id, error)
@@ -3268,7 +3425,10 @@ export class InterludeService {
     }
   }
 
-  private mainModelLabel() { return this.config.model.model || '未配置模型' }
+  mainModelLabel() {
+    const routing = this.llm.routing
+    return routing.legacy ? routing.models[routing.legacy.narrative].model || '未配置模型' : `llm 路由（${Object.keys(routing.models).length} 个模型，/route 查看）`
+  }
 
   /** The clean Canon used both by story creation and a full administrative reset. */
   private initialStorySetting(name?: string): StorySetting {
@@ -3492,16 +3652,29 @@ export class InterludeService {
       { table: 'interlude_state_patch', time: 'createdAt', placeholder: { status: 'rejected', proposedValue: EXPIRED_PLACEHOLDER, evidence: '' } },
     ] as const
     let expired = 0
+    const journalKeys = new Set<string>()
     for (const { table, time, placeholder } of targets) {
       const rows = await this.store.rows(OWNER_VIEWER, table, { storyId, audience: visitor, [time]: { $lte: cutoff } })
-      const ids = rows.filter(row => (row.content ?? row.proposedValue) !== EXPIRED_PLACEHOLDER).map(row => row.id)
+      const live = rows.filter(row => (row.content ?? row.proposedValue) !== EXPIRED_PLACEHOLDER)
+      if (table === 'interlude_script_entry') for (const row of live) journalKeys.add(String(row.audience).slice('visitor:'.length))
+      const ids = live.map(row => row.id)
       if (ids.length) await this.dbSet(table, { id: { $in: ids } }, { ...placeholder, ...(table === 'interlude_script_entry' ? {} : { updatedAt: now }) })
       expired += ids.length
     }
     // The website transcript is a transport copy (like Telegram's own history); it expires with the visitor records.
+    if (this.journal.enabled) {
+      for (const row of await this.dbGet('interlude_web_message', { createdAt: { $lte: cutoff } }) as Array<{ visitorId: string }>) journalKeys.add(`web:${row.visitorId}`)
+    }
     expired += await this.dbWrite(async () => (await this.ctx.database.remove('interlude_web_message', { createdAt: { $lte: cutoff } })).removed)
     // A visitor idle past the TTL loses its id/key; its records above are already gone.
     await this.dbWrite(() => this.ctx.database.remove('interlude_web_visitor', { lastSeenAt: { $lte: cutoff } }))
+    // The journal copy expires too (roadmap 4.12): rebuild each touched visitor file from what the database still holds.
+    // Not awaited, so file IO stays outside the story lock; rebuild deletes a file left with no lines.
+    if (this.journal.enabled && journalKeys.size) {
+      void (async () => {
+        for (const key of journalKeys) await this.rebuildVisitorJournal(storyId, key)
+      })().catch(error => this.reportStandalone('warn', '过期访客的 journal 重建失败 错误=%s', error))
+    }
     return expired
   }
 
@@ -3772,6 +3945,11 @@ export class InterludeService {
   private async persistCompaction(story: InterludeStory, scene: InterludeScene, decision: CompactionDecision, entries: ScriptEntry[], now: Date) {
     // 摘要更新成功后才移动 lastEntryId，确保失败时原始条目仍会在下次被重新处理。
     const scenePatch = decision.scene ?? {}
+    // journal 剧情概要：每次生成新的场景摘要就追加一段（只追加，数据库里的摘要之后会被覆盖）。
+    if (scenePatch.summary?.trim() && scenePatch.summary !== scene.summary) {
+      const range = `${formatLogTime(scene.startedAt, story.setting.timezone)} – ${formatLogTime(entries.at(-1)?.occurredAt ?? now, story.setting.timezone)}`
+      this.journal.story(`场景摘要（${range}）`, clip(scenePatch.summary, this.memoryConfig.sceneSummaryCharacters), now)
+    }
     await this.dbSet('interlude_scene', { id: scene.id }, {
       hook: clip(scenePatch.hook ?? scene.hook, this.memoryConfig.sceneHookCharacters),
       summary: clip(scenePatch.summary ?? scene.summary, this.memoryConfig.sceneSummaryCharacters),
@@ -3793,9 +3971,9 @@ export class InterludeService {
     }
     const arc = await this.activeArc(story.id)
     if (arc && decision.arc) {
-      await this.dbSet('interlude_arc', { id: arc.id }, {
-        title: clip(decision.arc.title ?? arc.title, 255), summary: clip(decision.arc.summary ?? arc.summary, this.memoryConfig.arcSummaryCharacters), updatedAt: now,
-      })
+      const title = clip(decision.arc.title ?? arc.title, 255), summary = clip(decision.arc.summary ?? arc.summary, this.memoryConfig.arcSummaryCharacters)
+      await this.dbSet('interlude_arc', { id: arc.id }, { title, summary, updatedAt: now })
+      if (summary.trim() && summary !== arc.summary) this.journal.story(`剧情弧「${title}」`, summary, now)
     }
     for (const fact of decision.facts ?? []) {
       if (!hasCompactionEvidence(fact.sourceEntryIds, entries)) continue

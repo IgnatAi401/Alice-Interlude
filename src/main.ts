@@ -2,7 +2,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 import { resolveConfig } from './config'
-import { modelApiKey } from './narrator'
+import { missingKeyEnv } from './llm/config'
 import { InterludeService } from './service'
 import { Runtime } from './runtime'
 import { Storage } from './database'
@@ -13,6 +13,7 @@ import type { AdapterInboundEvent } from './router/events'
 import { QUOTA_REPLY } from './router/quota'
 import { WebServer } from './adapters/web'
 import { runMigrations } from './memory/migrate'
+import { dailyBackup } from './backup'
 
 export async function loadConfig(path = resolve('config.yaml')) {
   let text: string
@@ -31,13 +32,17 @@ export async function loadConfig(path = resolve('config.yaml')) {
 export async function start() {
   assertMacOS()
   const env = readTelegramEnvironment()
-  if (!modelApiKey()) throw new Error('请填写环境变量 LLM_API_KEY。')
   const config = await loadConfig()
+  const missingKeys = missingKeyEnv(config.routing!)
+  if (missingKeys.length) throw new Error(`请填写环境变量 ${missingKeys.join('、')}。`)
+  if (config.routing!.source === 'llm' && Object.keys(process.env).some(name => /^LLM_(?!API_KEY$)/.test(name) && process.env[name]?.trim())) {
+    console.info('已配置 llm 段：LLM_* 中的模型地址、模型名和识图设置不再生效（温度、输出上限、超时仍按原配置）。')
+  }
   await mkdir(resolve('data'), { recursive: true })
   const storage = new Storage(resolve('data/interlude.sqlite'))
   await runMigrations(storage)
   const runtime = new Runtime(storage, config.logging.level === 'debug')
-  const bot = new TelegramBot(env, storage, config.model.vision?.enabled === true)
+  const bot = new TelegramBot(env, storage, config.routing!.vision)
   runtime.bots.push(bot)
   const service = new InterludeService(runtime, config, env)
   if (!config.blindMode?.enabled) registerCommands(runtime, service)
@@ -57,15 +62,27 @@ export async function start() {
     reviewName: name => service.reviewVisitorName(name),
     timezone: config.storyDefaults.timezone,
     characterName: config.storyDefaults.characterName,
-    visitorTtlDays: config.memory?.visitorTtlDays ?? 30,
+    visitorTtlDays: config.memory?.visitorTtlDays ?? 0,
+    renamed: (visitorId, name) => service.journalRename(visitorId, name),
   })
   service.attachWeb(web)
+  // Daily backup: checked at startup and hourly; the file for the local day makes it once a day.
+  let backupRunning: Promise<void> | undefined
+  const runBackup = () => {
+    backupRunning ??= dailyBackup(storage, resolve('data/backups'), config.storyDefaults.timezone)
+      .then(result => { if (result.created) console.info(`数据库已备份：data/backups/${result.created}`) })
+      .catch(error => console.warn(`数据库备份失败：${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => { backupRunning = undefined })
+  }
+  runBackup()
+  runtime.setInterval(runBackup, 60 * 60 * 1000)
   let stopPromise: Promise<void> | undefined
   const stop = () => stopPromise ??= (async () => {
     bot.stop()
     await web.stop()
     try { await runtime.stop() } finally {
-      try { await service.shutdown() } finally { storage.close() }
+      // An in-flight backup still reads the database, so it finishes before close.
+      try { await service.shutdown() } finally { await backupRunning; storage.close() }
     }
   })()
   const signalHandler = () => { void stop().catch(() => { process.exitCode = 1 }) }

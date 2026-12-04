@@ -52,6 +52,8 @@ pnpm start
 
 按 `Ctrl+C` 会停止接收、取消待执行计时器和请求、关闭可选浏览器与 SQLite。下次 `pnpm start` 会读取原有记录和接收位置。修改 `.env` 或 `config.yaml` 后也需要重启。
 
+程序每天自动备份一次数据库到 `data/backups/interlude-YYYY-MM-DD.sqlite`（启动时和之后每小时检查，按故事时区算日期），只保留最近 14 份。恢复时先停止程序，把要用的备份复制为 `data/interlude.sqlite`，并删掉同目录下的 `interlude.sqlite-wal`、`interlude.sqlite-shm`，再启动。
+
 只运行一个使用该 token 的接收进程。程序没有自动安装登录项或后台服务，关机后需要手动启动。
 
 如需群聊，用 [配置指南](CONFIGURATION.md) 的群聊例子，同时填写环境白名单和群配置。可选浏览功能需要 Google Chrome 位于 `/Applications/Google Chrome.app`，不需要时保持关闭。

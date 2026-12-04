@@ -14,6 +14,8 @@ export interface TurnTools {
   promptNotes: string
   /** Rounds of tool execution before the loop forces a final answer. */
   maxSteps: number
+  /** Books every model request of the loop under one turn (llm/usage.ts). */
+  turnId?: string
   execute(name: string, input: unknown): Promise<ToolResult>
 }
 

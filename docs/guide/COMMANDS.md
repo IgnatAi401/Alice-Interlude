@@ -13,6 +13,7 @@
 | `/status` | 查看故事和模型状态 |
 | `/tools [on/off]` | 查看或开关主人私聊工具（recall、read_skill、exec），重启后保持 |
 | `/web [on/off]` | 查看或开关网站接口，立即开关端口，重启后保持 |
+| `/route [probe]` | 查看模型路由、今日次数与费用、最近错误；`probe` 给每个模型发一个极小请求检查可用性 |
 | `/quota [上限]` | 查看今日非主人轮数用量，或修改每日上限（默认 200，0 表示暂停所有非主人回合），重启后保持 |
 | `/pause`、`/resume` | 暂停、恢复处理 |
 | `/advance` | 补写生活到现在 |
@@ -33,6 +34,8 @@
 | `/memory_consolidate` | 立即执行一次每晚记忆整理（需确认） |
 | `/memory_visitors` | 最近的访客（其他私聊、群聊） |
 | `/memory_visitor <标识>` | 某个访客的记录；标识形如 `tg:123`、`tg-group:-100123` |
+| `/visitor_forget <标识>` | 删除某个访客的剧本、事实、网页聊天记录和 journal 文件（需确认）；网站访客写 `web:v_…` 或 `web:g_…` |
+| `/journal_rebuild <标识>` | 从数据库重建某个访客的 journal 文件 |
 | `/exec [编号]` | 查看最近的命令审批；带编号时显示命令全文和输出 |
 | `/memory_intents [条数]` | 查看待执行计划 |
 | `/memory_cancel <编号>` | 取消计划或延迟消息 |

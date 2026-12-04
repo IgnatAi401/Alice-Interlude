@@ -2,6 +2,10 @@
 
 ## 未发布
 
+- 模型调用改经适配层 `src/llm/`（Anthropic Messages 与 Gemini 原生协议）。不写新的 `llm` 段时行为不变，仍用 `LLM_*` 单模型。新增 `/route` 查看路由与今日、本月用量费用，`/route probe` 给每个模型发一个极小请求做检查；每次模型请求记入 `interlude_model_usage` 表（只有用量和费用，不含内容和 key，保留 90 天）。`/route probe` 只报告结果，不会让路由跳过出错的模型。写了 `llm` 段时不再校验用不到的 `LLM_MODEL`、`LLM_BASE_URL`。`llm` 段目前只供试用：每类调用取第一个可用候选，失败不切换、不做预算控制（阶段 12b 补齐）。模型请求不再跟随重定向。
+- 访客记录默认长期保存：`memory.visitorTtlDays` 默认从 30 改为 0（已在配置里写了天数的保持原值）；网站说明页告知改为“对话会被保存，站长（主人）可以查看”（不写保留天数）。新增 `/visitor_forget <标识>` 删除单个访客的记录、网页聊天记录和 journal 文件。
+- 新增人可读档案 `data/journal/`（`journal.enabled` 默认开启，`journal.dir`）：每个访客一个 Markdown 文件逐条记录对话，`INDEX.md` 列出访客，`story/<年-月>.md` 追加场景摘要、剧情弧和每日状态；`/journal_rebuild <标识>` 重建访客文件，清空故事时整体归档到 `archive/`。`/doctor` 增加数据库大小与访客数。
+- 数据库每日自动备份到 `data/backups/`，保留最近 14 份；恢复步骤见 `docs/guide/DEPLOYMENT.md` 第 4 节。
 - 网站接口防刷身份：申请身份码改为单独限额（新配置 `web.newVisitorsPerIpPerHour` 默认 5、`web.newVisitorsPerIpPerDay` 默认 10、全站 `web.newVisitorsPerHour` 默认 30，超出分别返回 429 `code: "visitor_limit"` / `"visitor_busy"`），不再占用消息的 IP 限额；新增每个 IP 每天的消息上限 `web.turnsPerIpPerDay`（默认 40，超出返回 429 `code: "ip_daily_limit"`），一个人换多少身份都用不光全站每日轮数；所有按 IP 的限制对 IPv6 按 /64 前缀计。
 - 主人私聊时，Alice 能看到最近几位访客（其他私聊、群聊、网站）的最后几句对话，包在 `<visitor_notes>` 里作为引用资料；新增 `memory.visitorDigestLimit`（默认 5 位，0 关闭）、`memory.visitorDigestDays`（默认 3 天）。带了访客资料的回合写出的事实一律为私密；后台推进不再读取访客记录。
 - 部署调整：`api.ignat.ai` 上给人看的页面（`/`、`/alice/` 和其余路径的 404）改由独立的文档站（`API-Page` 项目，Cloudflare Worker 路由）提供；Tunnel 的 ingress 只转发 `/alice/api/*`，并需在 Cloudflare 为 `api.ignat.ai/alice/api/*` 建一条不运行 Worker 的路由。程序行为不变，Alice 内置说明页只在本机可见。步骤见 `docs/guide/DEPLOYMENT.md` 第 5 节。
