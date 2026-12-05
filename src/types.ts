@@ -529,11 +529,16 @@ export interface NarrativeRequest {
 /** The public status line and when it was written. */
 export interface PublicStatus { text: string; at: string }
 
-/** about.md (or memory.publicOwnerProfile as fallback) plus the sections matching this turn. All public (S15). */
+/**
+ * Owner-written knowledge files whole (memory.publicOwnerProfile when there are none), sent in the cached
+ * prefix, plus feeds/ and interview/ sections matching this turn. All public (S15).
+ */
 export interface OwnerProfile {
-  about: string
+  files: OwnerProfileFile[]
   sections: OwnerProfileSection[]
 }
+
+export interface OwnerProfileFile { source: string; title: string; updated?: string; text: string }
 
 export interface OwnerProfileSection { source: string; title: string; section?: string; updated?: string; text: string }
 

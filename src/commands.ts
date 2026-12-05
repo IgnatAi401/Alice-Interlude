@@ -160,7 +160,7 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
   ctx.command('interlude.kb', '查看主人知识库：目录、文件、块数和读取警告')
     .action(async ({ session = missingSession() }) => {
       if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
-      return knowledgeReport(service, await service.knowledgeStatus())
+      return knowledgeReport(service, await service.knowledge.status())
     })
 
   ctx.command('interlude.kb.feeds', '立即抓取已开启的公开来源（GitHub、RSS、Bangumi、Steam）写入 feeds/')
@@ -191,7 +191,7 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
     .action(async ({ session = missingSession() }) => {
       if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
       await service.knowledge.refresh(true)
-      return `已重建。\n${await knowledgeReport(service, await service.knowledgeStatus())}`
+      return `已重建。\n${await knowledgeReport(service, await service.knowledge.status())}`
     })
 
   ctx.command('interlude.pause', '暂停当前故事的自动处理，不删除任何记录')
@@ -696,13 +696,16 @@ async function interviewLines(service: InterludeService) {
   return lines
 }
 
-async function knowledgeReport(service: InterludeService, status: Awaited<ReturnType<InterludeService['knowledgeStatus']>>) {
+async function knowledgeReport(service: InterludeService, status: Awaited<ReturnType<InterludeService['knowledge']['status']>>) {
   const extra = [...feedLines(service), ...await interviewLines(service)]
   if (!status.exists) return [`知识库目录不存在：${status.dir}\n建好目录并写 about.md 即可；不存在时访客回合使用 memory.publicOwnerProfile。`, ...status.warnings.map(warning => `⚠️ ${warning}`), ...extra].join('\n')
-  const lines = [`知识库目录：${status.dir}`, `about.md：${status.about ? '有（每轮注入）' : '没有（改用 memory.publicOwnerProfile）'}`]
-  const others = status.files.filter(file => file.path !== 'about.md')
-  lines.push(others.length ? `其他文件 ${others.length} 个：` : '没有其他文件。')
-  for (const file of others) lines.push(`• ${file.path}：${file.title}，${file.sections} 块，${(file.bytes / 1024).toFixed(1)} KB${file.updated ? `，更新于 ${file.updated}` : ''}`)
+  const lines = [`知识库目录：${status.dir}`, `about.md：${status.about ? '有' : '没有'}`]
+  const whole = status.files.filter(file => file.whole), searched = status.files.filter(file => !file.whole)
+  const size = (files: typeof whole) => (files.reduce((sum, file) => sum + file.bytes, 0) / 1024).toFixed(1)
+  lines.push(whole.length ? `每轮全文带上 ${whole.length} 个文件，共 ${size(whole)} KB：` : '没有自己写的文件，改用 memory.publicOwnerProfile。')
+  for (const file of whole) lines.push(`• ${file.path}：${file.title}`)
+  if (searched.length) lines.push(`按话题检索 ${searched.length} 个文件（feeds/、interview/），共 ${size(searched)} KB：`)
+  for (const file of searched) lines.push(`• ${file.path}：${file.sections} 块${file.updated ? `，更新于 ${file.updated}` : ''}`)
   if (status.warnings.length) lines.push('警告：', ...status.warnings.map(warning => `⚠️ ${warning}`))
   return [...lines, ...extra].join('\n')
 }

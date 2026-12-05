@@ -4070,11 +4070,6 @@ export class InterludeService {
     return this.config.tools ?? DEFAULT_CONFIG.tools!
   }
 
-  /** /kb status, with the publicOwnerProfile fallback checked against maxChars. */
-  knowledgeStatus() {
-    return this.knowledge.status(this.memoryConfig.publicOwnerProfile ?? '')
-  }
-
   private get knowledgeConfig() {
     return this.config.knowledge ?? DEFAULT_KNOWLEDGE_CONFIG
   }

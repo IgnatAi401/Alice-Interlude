@@ -2,7 +2,7 @@
 
 ## 未发布
 
-- 知识库截断提醒：`about.md` 超过 `knowledge.maxChars`、或占满它让检索片段放不下、某一块超过 1000 字、或没有 `about.md` 时兜底的 `memory.publicOwnerProfile` 超过 `maxChars`，都会在日志、`/doctor` 最近警告和 `/kb` 里提示（以前超出部分静默丢弃）。修复 `/kb_reload` 回复显示为 `[object Promise]`。
+- 知识库改为手写文件每轮全文带上：`knowledge.dir` 里你自己写的 `.md`（`feeds/`、`interview/` 以外）不再按话题检索，每个聊天回合都全文交给 Alice，放在请求开头供模型服务缓存，没有字数上限；只有自动导入和采访回答仍按话题检索，`knowledge.topK`、`knowledge.maxChars` 只管这部分。`/kb` 分开列出两类文件。修复 `/kb_reload` 回复显示为 `[object Promise]`。
 - 审查修复：模型输出不能再创建宿主内部的计划类型（如补发、采访）；公开记录被撤回时，访客看到的“Alice 此刻在做什么”一并清除；重启后先发 `/route` 不再让本月预算从 0 算起；网站排队上限在消息进入时就占位，同一时刻涌入的新访客不会超过 `web.maxQueuedTurns`，访客的到期计划在满员时等下次扫描；采访只在问题确实发出后才等回答，草稿失败会自动重试（最多 3 次）；日志中的访客模式码只显示前 6 位；自动导入拒绝本机与内网地址；请求导出写入失败不再卡住预算。
 - 运维：`/doctor` 增加今日非主人轮数余量、待审批命令数和最近的警告与错误（只在内存，重启清空；失明模式下不记录）。新增私聊提醒：非主人轮数用到 90% 和用完时各提醒一次（每天），模型请求连续失败 3 次时提醒（每小时最多一次）。
 - 知识库自动导入与采访：`knowledge.feeds` 可开启 GitHub、RSS、Bangumi、Steam 四个公开来源，每天导入到 `feeds/`；`knowledge.interview`（默认每天 1 个问题，0 关闭）让 Alice 在私聊里问你问题，回答整理成草稿后由你点按钮决定写入 `interview/`、只私下记住或删除；访客问到知识库里没有的话题会记成“知识缺口”（只有主题和人数），用于选题，你私聊时 Alice 也能看到。新增 `/kb_feeds`、`/kb_interview`、`/kb_gaps_clear`，`/kb` 显示导入结果、候选与缺口；新环境变量 `STEAM_API_KEY`（仅 Steam 导入需要）。

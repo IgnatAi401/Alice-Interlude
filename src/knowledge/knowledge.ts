@@ -3,16 +3,16 @@ import { lstat, readdir, readFile, realpath } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import { expandHome } from '../capabilities/skills'
 import { buildFtsQuery } from '../memory/fts'
-import type { OwnerProfile, OwnerProfileSection } from '../types'
+import type { OwnerProfile, OwnerProfileFile, OwnerProfileSection } from '../types'
 import { DEFAULT_FEEDS_CONFIG, type FeedsConfig } from './feeds'
 import { DEFAULT_INTERVIEW_CONFIG, type InterviewConfig } from './interview'
 
 export interface KnowledgeConfig {
   /** Outside the repo like skills; only the owner writes here (S15). */
   dir: string
-  /** Searched sections per turn besides about.md. */
+  /** Searched sections per turn from feeds/ and interview/. */
   topK: number
-  /** Characters of <owner_profile> per turn, about.md included. */
+  /** Characters of searched sections per turn; owner-written files are always sent whole. */
   maxChars: number
   /** Public sources imported daily into feeds/ (roadmap 4.10.5); every source off by default. */
   feeds: FeedsConfig
@@ -31,27 +31,29 @@ const MAX_FILES = 200
 const MAX_DEPTH = 3
 const SECTION_CHARS = 1_000
 const ABOUT = 'about.md'
+// Generated, growing folders are searched per turn; everything the owner wrote by hand is sent whole.
+const SEARCHED_DIRS = ['feeds/', 'interview/']
+const searched = (path: string) => SEARCHED_DIRS.some(dir => path.startsWith(dir))
 const CJK_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu
 
-export interface KnowledgeFileInfo { path: string; title: string; updated: string; sections: number; bytes: number }
+export interface KnowledgeFileInfo { path: string; title: string; updated: string; sections: number; bytes: number; whole: boolean }
 export interface KnowledgeStatus { dir: string; exists: boolean; about: boolean; files: KnowledgeFileInfo[]; warnings: string[] }
 
 interface FileState { stamp: string; info: KnowledgeFileInfo }
 
 /**
- * The owner's knowledge base (roadmap 4.10): Markdown files the owner wrote, cut into `##` sections and
- * indexed in an in-memory FTS5 trigram table. Nothing a model outputs is ever written here; the index is
+ * The owner's knowledge base (roadmap 4.10): files the owner wrote are sent whole every chat turn; feeds/ and
+ * interview/ are cut into `##` sections and indexed in an in-memory FTS5 trigram table. Nothing a model outputs is ever written here; the index is
  * rebuilt from the files, compared by modification time and size before each use.
  */
 export class KnowledgeBase {
   private readonly db = new DatabaseSync(':memory:')
   private files = new Map<string, FileState>()
-  private about = ''
+  private whole = new Map<string, OwnerProfileFile>()
   private warnings: string[] = []
   private exists = false
   private dirKey = ''
   private pending: Promise<void> = Promise.resolve()
-  private fallbackWarned = ''
 
   constructor(private config: () => KnowledgeConfig, private warn: (message: string) => void = () => {}) {
     this.db.exec(`CREATE VIRTUAL TABLE kb USING fts5(path UNINDEXED, title UNINDEXED, updated UNINDEXED, heading, body, tokenize='trigram')`)
@@ -64,28 +66,23 @@ export class KnowledgeBase {
     return run
   }
 
-  /** `fallback` is memory.publicOwnerProfile, so /kb can tell when it is cut too. */
-  async status(fallback = ''): Promise<KnowledgeStatus> {
+  async status(): Promise<KnowledgeStatus> {
     await this.refresh()
-    const cut = this.about ? '' : fallbackWarning(fallback, this.config().maxChars)
-    return { dir: expandHome(this.config().dir), exists: this.exists, about: !!this.about, files: [...this.files.values()].map(file => file.info), warnings: [...this.warnings, ...cut ? [cut] : []] }
+    return { dir: expandHome(this.config().dir), exists: this.exists, about: this.whole.has(ABOUT), files: [...this.files.values()].map(file => file.info), warnings: [...this.warnings] }
   }
 
   /**
-   * The <owner_profile> content for one turn: about.md (or the fallback text when it is missing) and the
-   * sections that best match the recent conversation, within maxChars.
+   * The <owner_profile> content for one turn: every owner-written file whole, about.md first, in a stable
+   * order so the block stays in the cached prefix (or the fallback text when there are none), plus the
+   * feeds/ and interview/ sections that best match the recent conversation, within maxChars.
    */
   async profileFor(queryTexts: string[], fallback = ''): Promise<OwnerProfile | undefined> {
     await this.refresh()
     const { topK, maxChars } = this.config()
-    if (!this.about) {
-      // Scan warnings cover about.md; the fallback lives in config.yaml, so it is checked here, once per change.
-      const cut = fallbackWarning(fallback, maxChars)
-      if (cut && cut !== this.fallbackWarned) this.warn(`知识库：${cut}`)
-      this.fallbackWarned = cut
-    }
-    const about = (this.about || fallback.trim()).slice(0, maxChars)
-    let budget = maxChars - about.length
+    const files = [...this.whole.values()].sort((left, right) =>
+      Number(right.source === ABOUT) - Number(left.source === ABOUT) || (left.source < right.source ? -1 : left.source > right.source ? 1 : 0))
+    if (!files.length && fallback.trim()) files.push({ source: 'memory.publicOwnerProfile', title: '', text: fallback.trim() })
+    let budget = maxChars
     const sections: OwnerProfileSection[] = []
     const query = buildFtsQuery(queryTexts.filter(Boolean).join('\n'))
     if (topK > 0 && budget > 100) {
@@ -106,7 +103,7 @@ export class KnowledgeBase {
         sections.push({ source: row.path, title: row.title, ...(row.heading ? { section: row.heading } : {}), ...(row.updated ? { updated: row.updated } : {}), text })
       }
     }
-    return about || sections.length ? { about, sections } : undefined
+    return files.length || sections.length ? { files, sections } : undefined
   }
 
   /**
@@ -153,7 +150,6 @@ export class KnowledgeBase {
       next.set(item.path, item)
     }
     for (const path of [...this.files.keys()]) if (!next.has(path)) this.remove(path)
-    if (!next.has(ABOUT)) this.about = ''
     for (const [path, item] of next) {
       if (this.files.get(path)?.stamp === item.stamp) continue
       this.remove(path)
@@ -161,18 +157,16 @@ export class KnowledgeBase {
       const text = await readInside(root, item.file)
       if (text === undefined) { warnings.push(`${path} 无法读取或不在目录内，已忽略`); continue }
       const doc = parseDocument(text, path)
-      if (path === ABOUT) {
-        this.about = doc.sections.map(section => section.heading ? `## ${section.heading}\n${section.body}` : section.body).join('\n\n').trim()
+      if (!searched(path)) {
+        const text = doc.sections.map(section => section.heading ? `## ${section.heading}\n${section.body}` : section.body).join('\n\n').trim()
+        if (text) this.whole.set(path, { source: path, title: doc.title, ...(doc.updated ? { updated: doc.updated } : {}), text })
       } else {
         const insert = this.db.prepare('INSERT INTO kb (path, title, updated, heading, body) VALUES (?, ?, ?, ?, ?)')
         for (const section of doc.sections) insert.run(path, doc.title, doc.updated, section.heading, section.body)
       }
-      this.files.set(path, { stamp: item.stamp, info: { path, title: doc.title, updated: doc.updated, sections: path === ABOUT ? 1 : doc.sections.length, bytes: item.bytes } })
+      this.files.set(path, { stamp: item.stamp, info: { path, title: doc.title, updated: doc.updated, sections: doc.sections.length, bytes: item.bytes, whole: !searched(path) } })
     }
-    // Anything past these limits is silently dropped from <owner_profile>, so say so.
-    const { maxChars } = this.config()
-    if (this.about.length > maxChars) warnings.push(`about.md 有 ${this.about.length} 字，超过 knowledge.maxChars（${maxChars}），超出部分不会给模型`)
-    else if (this.about && maxChars - this.about.length < 100) warnings.push(`about.md 占满了 knowledge.maxChars（${maxChars}），检索到的片段放不下`)
+    // Searched sections past this length are silently cut in <owner_profile>, so say so.
     const long = this.db.prepare('SELECT path, heading, length(body) AS size FROM kb WHERE length(body) > ? ORDER BY path').all(SECTION_CHARS) as Array<{ path: string; heading: string; size: number }>
     for (const row of long) warnings.push(`${row.path}「${row.heading || '开头'}」有 ${row.size} 字，每块只用前 ${SECTION_CHARS} 字`)
     // Warn once per change, not on every turn.
@@ -183,19 +177,14 @@ export class KnowledgeBase {
   private remove(path: string) {
     this.db.prepare('DELETE FROM kb WHERE path = ?').run(path)
     this.files.delete(path)
-    if (path === ABOUT) this.about = ''
+    this.whole.delete(path)
   }
 
   private clear() {
     this.db.exec('DELETE FROM kb')
     this.files.clear()
-    this.about = ''
+    this.whole.clear()
   }
-}
-
-function fallbackWarning(fallback: string, maxChars: number) {
-  const size = fallback.trim().length
-  return size > maxChars ? `没有 about.md，改用的 memory.publicOwnerProfile 有 ${size} 字，只有前 ${maxChars} 字会给模型` : ''
 }
 
 /** Plain .md files under root, no hidden entries, never through a symbolic link. Sorted for a stable order. */

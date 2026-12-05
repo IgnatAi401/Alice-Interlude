@@ -184,7 +184,7 @@ telegram:
 #   overlayMonthlyWindowDays: 10
 #   overlayWeeklySummaryCharacters: 1600
 #   overlayMonthlySummaryCharacters: 2400
-#   publicOwnerProfile: ""          # 旧配置：知识库没有 about.md 时的兜底，以后删除
+#   publicOwnerProfile: ""          # 旧配置：知识库没有手写文件时的兜底，以后删除
 #   publicDigestEnabled: false      # 为非主人聊天另外生成公开版摘要
 #   publicDigestEntryThreshold: 20
 #   consolidateEnabled: false       # 每晚整理记忆
@@ -285,9 +285,9 @@ telegram:
 
 # ---- 主人知识库：可以对任何访客说的关于你和这个站点的事 ----
 # knowledge:
-#   dir: ~/AliceWorkspace/profile   # about.md 每轮注入；其他 .md 按 ## 切块检索
-#   topK: 4                         # 每轮最多检索几块
-#   maxChars: 3000                  # 每轮注入总字数上限（含 about.md）
+#   dir: ~/AliceWorkspace/profile   # 手写 .md 每轮全文注入；feeds/、interview/ 按 ## 切块检索
+#   topK: 4                         # 每轮最多从 feeds/、interview/ 检索几块
+#   maxChars: 3000                  # 检索部分的总字数上限
 #   feeds:                          # 每天把公开来源导入 feeds/<来源>.md；默认全部关闭
 #     github: { enabled: false, user: '' }           # GitHub 用户名，取公开动态
 #     rss: { enabled: false, url: '', title: '' }    # 博客 RSS/Atom，只接受 https://

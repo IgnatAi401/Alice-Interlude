@@ -92,7 +92,7 @@ telegram:
 - `runtime.splitReplyMessages` 和打字延迟：自然拆分多条回复。`typingJitterRatio`（默认 0.3）让每段打字时间上下随机浮动约 30%，填 0 恢复固定延迟；模型回复很快时，首条气泡也会按字数等够打字时间再发，等待中收到新消息会合并重写。
 - `runtime.allowProactiveMessages`：是否允许主动可见联系，默认关闭。
 - `memory`：场景压缩阈值、事实数量、人物变化证据和冷却期；检索为全文索引（中文三字片段）与重要度排序。
-- `memory.publicOwnerProfile`：旧配置，只在知识库目录里没有 `about.md` 时作为主人介绍使用；请把内容移到 `about.md`，以后的版本会删除这一项。
+- `memory.publicOwnerProfile`：旧配置，只在知识库目录里没有手写文件时作为主人介绍使用；请把内容移到知识库，以后的版本会删除这一项。
 - `memory.visitorDigestLimit`：主人私聊时附上最近活跃的几位访客（其他私聊、群聊、网站）各自最后 4 句对话，让你可以问 Alice“最近谁来过”，默认 5 位，`0` 关闭；只看 `memory.visitorDigestDays`（默认 3）天内活跃过的。附了这些内容的回合，Alice 记下的事实都按私密处理。
 - `memory.publicDigestEnabled`：默认 `false`。开启后，后台会只用公开条目和公开事实另外生成一份场景摘要、剧情弧、continuity 和氛围描述，给非主人聊天使用（关闭时这些聊天看不到这几项）。每次生成是一次额外的压缩模型调用。可用 `/interlude.context.public` 检查生成结果。
 - `memory.publicDigestEntryThreshold`：公开版每积累多少条新的公开条目刷新一次，默认 20；第一次只要 3 条。
@@ -115,12 +115,13 @@ telegram:
 - `knowledge.dir`：默认 `~/AliceWorkspace/profile`。目录结构：
   ```text
   profile/
-    about.md       核心介绍，每轮都给 Alice，建议 800 字以内
-    projects.md    其他文件随意命名，按 ## 二级标题切块，按聊天话题检索
-    faq.md
+    about.md       核心介绍和说话规则，排在最前
+    travel.md      其他手写文件随意命名
+    feeds/         自动导入（程序写）
+    interview/     采访回答（程序写）
   ```
-  文件开头可写 frontmatter：`title`（标题）、`updated`（如 `2026-11`，Alice 会说成“上个月”这类相对时间）。
-- `knowledge.topK`：每轮最多检索几块，默认 4；`knowledge.maxChars`：每轮注入总字数上限（含 `about.md`），默认 3000；每块最多用前 1000 字。`about.md` 宜短（建议 1500 字内），给检索片段留位置；超限的部分不会给模型，`/kb` 会提示。
+  你手写的文件（`feeds/`、`interview/` 以外）**每轮全文**都给 Alice，没有字数上限，所以写得越精简越省钱；这部分在所有聊天里内容相同，模型服务能缓存，费用很低。`feeds/`、`interview/` 会越积越多，按 `##` 二级标题切块、按聊天话题检索。文件开头可写 frontmatter：`title`（标题）、`updated`（如 `2026-11`，Alice 会说成“上个月”这类相对时间）。
+- `knowledge.topK`：每轮最多从 `feeds/`、`interview/` 检索几块，默认 4；`knowledge.maxChars`：检索部分的总字数上限，默认 3000，每块最多用前 1000 字（超过的 `/kb` 会提示）。
 - 改文件、删文件下一条消息就生效，不用重启。只读目录里的 `.md` 普通文件（子目录最多 3 层），符号链接、隐藏文件、单个超过 50 KB 的文件、总量超过 500 KB 或超过 200 个的部分都会忽略，`/kb` 能看到警告。
 - 主人私聊同样带上这些内容；后台生活推进不带。
 - 知识库里的内容会发给模型服务、可能被 Alice 说给任何人，不要写不想公开的事。
