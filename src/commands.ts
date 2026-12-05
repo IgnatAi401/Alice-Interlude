@@ -160,7 +160,7 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
   ctx.command('interlude.kb', '查看主人知识库：目录、文件、块数和读取警告')
     .action(async ({ session = missingSession() }) => {
       if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
-      return knowledgeReport(service, await service.knowledge.status())
+      return knowledgeReport(service, await service.knowledgeStatus())
     })
 
   ctx.command('interlude.kb.feeds', '立即抓取已开启的公开来源（GitHub、RSS、Bangumi、Steam）写入 feeds/')
@@ -191,7 +191,7 @@ export function registerCommands(ctx: Runtime, service: InterludeService) {
     .action(async ({ session = missingSession() }) => {
       if (!requireManager(service, session)) return '当前 Telegram 聊天没有管理权限。'
       await service.knowledge.refresh(true)
-      return `已重建。\n${knowledgeReport(service, await service.knowledge.status())}`
+      return `已重建。\n${await knowledgeReport(service, await service.knowledgeStatus())}`
     })
 
   ctx.command('interlude.pause', '暂停当前故事的自动处理，不删除任何记录')
@@ -696,9 +696,9 @@ async function interviewLines(service: InterludeService) {
   return lines
 }
 
-async function knowledgeReport(service: InterludeService, status: Awaited<ReturnType<InterludeService['knowledge']['status']>>) {
+async function knowledgeReport(service: InterludeService, status: Awaited<ReturnType<InterludeService['knowledgeStatus']>>) {
   const extra = [...feedLines(service), ...await interviewLines(service)]
-  if (!status.exists) return [`知识库目录不存在：${status.dir}\n建好目录并写 about.md 即可；不存在时访客回合使用 memory.publicOwnerProfile。`, ...extra].join('\n')
+  if (!status.exists) return [`知识库目录不存在：${status.dir}\n建好目录并写 about.md 即可；不存在时访客回合使用 memory.publicOwnerProfile。`, ...status.warnings.map(warning => `⚠️ ${warning}`), ...extra].join('\n')
   const lines = [`知识库目录：${status.dir}`, `about.md：${status.about ? '有（每轮注入）' : '没有（改用 memory.publicOwnerProfile）'}`]
   const others = status.files.filter(file => file.path !== 'about.md')
   lines.push(others.length ? `其他文件 ${others.length} 个：` : '没有其他文件。')

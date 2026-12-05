@@ -51,6 +51,7 @@ export class KnowledgeBase {
   private exists = false
   private dirKey = ''
   private pending: Promise<void> = Promise.resolve()
+  private fallbackWarned = ''
 
   constructor(private config: () => KnowledgeConfig, private warn: (message: string) => void = () => {}) {
     this.db.exec(`CREATE VIRTUAL TABLE kb USING fts5(path UNINDEXED, title UNINDEXED, updated UNINDEXED, heading, body, tokenize='trigram')`)
@@ -63,9 +64,11 @@ export class KnowledgeBase {
     return run
   }
 
-  async status(): Promise<KnowledgeStatus> {
+  /** `fallback` is memory.publicOwnerProfile, so /kb can tell when it is cut too. */
+  async status(fallback = ''): Promise<KnowledgeStatus> {
     await this.refresh()
-    return { dir: expandHome(this.config().dir), exists: this.exists, about: !!this.about, files: [...this.files.values()].map(file => file.info), warnings: [...this.warnings] }
+    const cut = this.about ? '' : fallbackWarning(fallback, this.config().maxChars)
+    return { dir: expandHome(this.config().dir), exists: this.exists, about: !!this.about, files: [...this.files.values()].map(file => file.info), warnings: [...this.warnings, ...cut ? [cut] : []] }
   }
 
   /**
@@ -75,6 +78,12 @@ export class KnowledgeBase {
   async profileFor(queryTexts: string[], fallback = ''): Promise<OwnerProfile | undefined> {
     await this.refresh()
     const { topK, maxChars } = this.config()
+    if (!this.about) {
+      // Scan warnings cover about.md; the fallback lives in config.yaml, so it is checked here, once per change.
+      const cut = fallbackWarning(fallback, maxChars)
+      if (cut && cut !== this.fallbackWarned) this.warn(`知识库：${cut}`)
+      this.fallbackWarned = cut
+    }
     const about = (this.about || fallback.trim()).slice(0, maxChars)
     let budget = maxChars - about.length
     const sections: OwnerProfileSection[] = []
@@ -160,6 +169,12 @@ export class KnowledgeBase {
       }
       this.files.set(path, { stamp: item.stamp, info: { path, title: doc.title, updated: doc.updated, sections: path === ABOUT ? 1 : doc.sections.length, bytes: item.bytes } })
     }
+    // Anything past these limits is silently dropped from <owner_profile>, so say so.
+    const { maxChars } = this.config()
+    if (this.about.length > maxChars) warnings.push(`about.md 有 ${this.about.length} 字，超过 knowledge.maxChars（${maxChars}），超出部分不会给模型`)
+    else if (this.about && maxChars - this.about.length < 100) warnings.push(`about.md 占满了 knowledge.maxChars（${maxChars}），检索到的片段放不下`)
+    const long = this.db.prepare('SELECT path, heading, length(body) AS size FROM kb WHERE length(body) > ? ORDER BY path').all(SECTION_CHARS) as Array<{ path: string; heading: string; size: number }>
+    for (const row of long) warnings.push(`${row.path}「${row.heading || '开头'}」有 ${row.size} 字，每块只用前 ${SECTION_CHARS} 字`)
     // Warn once per change, not on every turn.
     if (warnings.join('\n') !== this.warnings.join('\n')) for (const warning of warnings) this.warn(`知识库：${warning}`)
     this.warnings = warnings
@@ -176,6 +191,11 @@ export class KnowledgeBase {
     this.files.clear()
     this.about = ''
   }
+}
+
+function fallbackWarning(fallback: string, maxChars: number) {
+  const size = fallback.trim().length
+  return size > maxChars ? `没有 about.md，改用的 memory.publicOwnerProfile 有 ${size} 字，只有前 ${maxChars} 字会给模型` : ''
 }
 
 /** Plain .md files under root, no hidden entries, never through a symbolic link. Sorted for a stable order. */
