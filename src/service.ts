@@ -9,22 +9,22 @@ import { createCompactor, createNarrator } from './narrator'
 import { LlmClient } from './llm/client'
 import { missingKeyEnv } from './llm/config'
 import { UsageLedger } from './llm/usage'
-import type { CallTag } from './llm/types'
+import { LlmError, type CallTag } from './llm/types'
 import { Logger, Runtime, MessageSession as Session, Time } from './runtime'
 import { urgeIntervalMinutes, urgeRhythm, urgeUserMessage } from './urge'
 import { AutoAdvanceConfig, activeRestWindow, clockMinutes, automaticIntervalMinutes, groupDueIntents, normalizeFollowUpMinutes, scheduleConversationFollowUps } from './schedule'
-import { AUDIENCE_TABLES, isTransientDatabaseError, normalizeContinuitySnapshot, mergeParticipantState, mergeSetting, narrativeCursor, normalizeDatabaseRow, normalizeParticipantState, normalizeStoryState, participantRelevance } from './state'
+import { AUDIENCE_TABLES, isTransientDatabaseError, normalizeContinuitySnapshot, mergeParticipantState, mergeSetting, narrativeCursor, participantCursor, normalizeDatabaseRow, normalizeParticipantState, normalizeStoryState, participantRelevance } from './state'
 import { SendFailure, TelegramEnvironment, classifySendFailure, isAllowedTelegramSession, readTelegramEnvironment, telegramChatId } from './adapters/telegram-private'
 import type { InboundEvent, ReplyHandle } from './router/events'
 import { resolveTier } from './router/tiers'
 import { Audience, ClassifiedAudience, Viewer, derivedAudience, normalizeAudience, visitorAudience } from './memory/audience'
 import { MEMORY_REF_TABLES, MemoryRef, MemoryStore, OWNER_VIEWER, PUBLIC_VIEWER, layerAudience } from './memory/store'
 import { ownerNarrativeRequest, readVisitorDigest } from './context/owner'
-import { publicDigestRequest, publicNarrativeRequest } from './context/public'
+import { publicDigestRequest, publicNarrativeRequest, publicStatusRequest } from './context/public'
 import { resolve } from 'node:path'
-import { calendarDayKey, formatLogTime, localClockMinutes } from './time'
+import { calendarDayKey, formatLogTime, localClockMinutes, storyLocalTimeContext } from './time'
 import { EXPIRED_PLACEHOLDER, consolidationRequest, duplicateMerges, validSupersessions, visitorExpiryCutoff } from './memory/consolidate'
-import { AgencyConfig, AgencyWindowState, AlterSystemConfig, AlterSystemState, AutomaticDeliverySummary, CompactionDecision, DeliveryState, EmotionalOffsetPrompt, FactDraft, FollowUpCommitmentDraft, FollowUpResolutionDraft, GroupContext, GroupMessageContext, IntentDraft, InterludeArc, InterludeParticipant, InterludeScene, InterludeStory, NarrativeCompactor, NarrativeDecision, NarrativeFact, NarrativeImage, NarrativeIntent, NarrativeInteraction, NarrativeProvider, NarrativeRequest, OutgoingMessageDraft, OverlaySnapshot, ParticipantState, PublicDigestDecision, ProactiveContactDraft, ScriptEntry, ScriptEntryDraft, StatePatchDraft, StatePatchProposal, StorySetting, StoryState, VisitorNote, WebObservation, emptyParticipantState, emptyStorySetting, emptyStoryState } from './types'
+import { AgencyConfig, AgencyWindowState, AlterSystemConfig, AlterSystemState, AutomaticDeliverySummary, CompactionDecision, DeliveryState, EmotionalOffsetPrompt, FactDraft, FollowUpCommitmentDraft, FollowUpResolutionDraft, GroupContext, GroupMessageContext, IntentDraft, InterludeArc, InterludeParticipant, InterludeScene, InterludeStory, NarrativeCompactor, NarrativeDecision, NarrativeFact, NarrativeImage, NarrativeIntent, NarrativeInteraction, NarrativeProvider, NarrativeRequest, OutgoingMessageDraft, OverlaySnapshot, ParticipantState, PublicDigestDecision, PublicStatus, ProactiveContactDraft, ScriptEntry, ScriptEntryDraft, StatePatchDraft, StatePatchProposal, StorySetting, StoryState, VisitorNote, WebObservation, emptyParticipantState, emptyStorySetting, emptyStoryState } from './types'
 import { clampNumber, clip, isRecord, normalizeFact, randomInteger, sameTimestamp, toDate } from './util'
 import { normalizeBrowserIntentDraft } from './web-policy'
 import { WebObserver } from './web-observer'
@@ -37,7 +37,13 @@ import type { TelegramCallback } from './adapters/telegram-private'
 import type { WebEndpoint } from './adapters/web'
 import { RuntimeSwitches } from './switches'
 import { DailyQuota } from './router/quota'
+import { RecentErrors } from './health'
+import { TurnSlots } from './router/slots'
 import { Journal, type JournalLine } from './journal/journal'
+import { DEFAULT_KNOWLEDGE_CONFIG, KnowledgeBase } from './knowledge/knowledge'
+import { FeedRunner } from './knowledge/feeds'
+import { GapStore } from './knowledge/gaps'
+import { CandidateStore, appendInterview, candidateText, pickQuestion, type KbCandidate, type OpenInterview, type PendingAnswer } from './knowledge/interview'
 import { randomUUID } from 'node:crypto'
 
 interface BufferedUserMessage {
@@ -65,10 +71,20 @@ interface BufferedNarrativeTurn {
   inFlightRequestId?: number
   firstMessageCommittedRequestId?: number
   obsoleteRequestIds: Set<number>
+  /** A visitor turn: per-participant lane and a concurrency slot instead of the story lock (roadmap 5.7.3). */
+  visitor: boolean
+  slotKey: string
+  slot?: () => void
+  slotPending?: boolean
+  /** Disposer of the next typing refresh while the turn is queued or generating. */
+  typingBeat?: () => void
 }
 
 /** Already-decided text waiting for transport; never handed to the narrator. */
 const TRANSPORT_INTENT_TYPES = ['split-message', 'delivery-retry']
+const PENDING_ANSWER_KEY = 'kb.interview.answer'
+/** Drafting tries per answer (the first right away, the rest from the sweep) before it is given up. */
+const INTERVIEW_DRAFT_ATTEMPTS = 3
 const isTransportIntent = (intent: Pick<NarrativeIntent, 'type'>) => TRANSPORT_INTENT_TYPES.includes(intent.type)
 /** A message that cannot be resent within this window is recorded as never delivered. */
 const DELIVERY_RETRY_WINDOW = 30 * Time.minute
@@ -93,6 +109,8 @@ interface BufferedGroupTurn {
   revision: number
   mentionedBot: boolean
   quotedBot: boolean
+  /** One model call per group at a time; groups run in parallel with each other and with visitors. */
+  running?: boolean
 }
 
 interface DueIntentWake {
@@ -134,8 +152,12 @@ export class InterludeService {
   private dueIntentWakeTimers = new Map<string, DueIntentWake>()
   /** Synchronously marks a relationship whose current typing chain was interrupted by new input. */
   private interruptedTypingParticipants = new Set<string>()
-  /** Prevent a background life turn from racing an unlocked live model call. */
+  /** Prevent a background life turn from racing an unlocked live owner call. Visitor and group turns never set it (S11). */
   private narratingStories = new Set<string>()
+  /** Concurrency for non-owner turns (website, other private chats, groups, visitor due plans). */
+  readonly visitorSlots: TurnSlots
+  /** Visitors whose due plan is queued or running, so a sweep does not start a second one. */
+  private visitorDueRunning = new Set<string>()
   /** Coalesce repeated post-turn compaction requests into one queued pass. */
   private scheduledCompactions = new Set<string>()
   /** Coalesce low-frequency atmosphere analysis without delaying the visible reply. */
@@ -148,6 +170,8 @@ export class InterludeService {
   /** /tools and /web, persisted in runtime_meta. */
   readonly switches: RuntimeSwitches
   readonly quota: DailyQuota
+  /** Last warnings and errors for /doctor; empty in Blind Mode, which keeps no details. */
+  readonly recentErrors = new RecentErrors()
   /** The only read path for memory tables; every read names its viewer. */
   private readonly store: MemoryStore
   /** Every tool; which ones a turn sees is decided by its tier (router/tiers.ts). */
@@ -166,6 +190,14 @@ export class InterludeService {
   private blindModeHealthIssue = false
 
   readonly journal: Journal
+  /** Owner knowledge base (roadmap 4.10); read-only here, the owner edits the files. */
+  readonly knowledge: KnowledgeBase
+  /** Daily import of configured public sources into feeds/ (roadmap 4.10.5). */
+  readonly feeds: FeedRunner
+  /** Topics visitors asked about that the knowledge base lacked (roadmap 4.10.6). */
+  readonly gaps: GapStore
+  /** Interview drafts awaiting the owner's button (roadmap 4.10.6). */
+  readonly kbCandidates: CandidateStore
 
   constructor(public ctx: Runtime, public config: Config,
     private readonly telegramEnvironment: TelegramEnvironment = readTelegramEnvironment()) {
@@ -173,8 +205,26 @@ export class InterludeService {
     const journalConfig = config.journal ?? DEFAULT_CONFIG.journal!
     this.journal = new Journal({ dir: resolve(journalConfig.dir), enabled: journalConfig.enabled, timezone: config.storyDefaults.timezone,
       warn: message => this.reportStandalone('warn', '%s', message) })
+    this.knowledge = new KnowledgeBase(() => this.config.knowledge ?? DEFAULT_KNOWLEDGE_CONFIG, message => this.reportStandalone('warn', '%s', message))
+    this.feeds = new FeedRunner({
+      config: () => this.knowledgeConfig.feeds, dir: () => this.knowledgeConfig.dir, timezone: () => this.config.storyDefaults.timezone,
+      env: process.env, getMeta: key => ctx.database.getMeta(key), setMeta: (key, value) => ctx.database.setMeta(key, value),
+      log: (level, message) => level === 'warn' ? this.reportStandalone('warn', '%s', message) : this.reportStandaloneOperation('standard', 'info', '%s', message),
+    })
+    this.gaps = new GapStore(ctx.database)
+    this.kbCandidates = new CandidateStore({
+      get: (query, options) => this.dbGet('interlude_kb_candidate', query, options),
+      create: row => this.dbCreate('interlude_kb_candidate', row),
+      // Status-conditioned updates and deletes are compare-and-swap on the single write queue.
+      set: async (query, patch) => (await this.dbSet('interlude_kb_candidate', query, patch) as { matched?: number } | undefined)?.matched ?? 0,
+      remove: query => this.dbWrite(async () => (await this.ctx.database.remove('interlude_kb_candidate' as never, query as never)).removed),
+    })
     this.switches = new RuntimeSwitches(ctx.database)
     this.quota = new DailyQuota(ctx.database, () => this.config.storyDefaults.timezone)
+    this.visitorSlots = new TurnSlots(() => ({
+      concurrent: this.config.web?.maxConcurrentTurns ?? DEFAULT_CONFIG.web!.maxConcurrentTurns,
+      queue: this.config.web?.maxQueuedTurns ?? DEFAULT_CONFIG.web!.maxQueuedTurns,
+    }))
     this.store = new MemoryStore({
       get: (table, query, options) => this.dbGet(table, query, options),
       ftsSearch: (index, match, limit) => this.dbRead(async () => this.ctx.database.ftsSearch(index, match, limit)),
@@ -212,7 +262,11 @@ export class InterludeService {
     const dumpRequestsDir = config.logging.dumpRequests && config.logging.verbosity === 'diagnostic'
       ? resolve('data/debug/requests')
       : undefined
-    this.llm = new LlmClient(ctx, configRouting(config), { ledger: new UsageLedger(ctx.database), dumpRequestsDir, silentLogs: silentModelLogs })
+    this.llm = new LlmClient(ctx, configRouting(config), { ledger: new UsageLedger(ctx.database), meta: ctx.database, dumpRequestsDir, silentLogs: silentModelLogs })
+    // Key failures, spending caps and "nothing available" reach the owner's chat (roadmap 12.9), at most hourly each.
+    this.llm.governor.onAlert = message => this.alertOwner(message)
+    // Daily turns nearly or fully used (roadmap 阶段 6).
+    this.quota.onWarn = message => this.alertOwner(message)
     this.narrator = createNarrator(this.llm, config.model)
     this.compactor = createCompactor(this.llm, config.model)
     // Start scheduling after construction finishes.
@@ -229,6 +283,12 @@ export class InterludeService {
     this.ctx.setInterval(() => void this.sweep().catch(error => this.reportStandalone('warn', '后台推进失败 错误=%s', error)), sweepInterval * Time.minute)
     if (this.memoryConfig.enabled) this.ctx.setInterval(() => void this.compactStories().catch(error => this.reportStandalone('warn', '后台记忆整理失败 错误=%s', error)), Math.max(1, this.memoryConfig.backgroundIntervalMinutes) * Time.minute)
     void this.recoverApprovals().catch(error => this.reportStandalone('warn', '审批记录恢复失败 错误=%s', error))
+    void this.recoverKbCandidates().catch(error => this.reportStandalone('warn', '知识库候选恢复失败 错误=%s', error))
+    // Feeds check hourly and fetch each source once a local day; candidates expire within ten minutes of their deadline.
+    const runFeeds = () => void this.feeds.run().catch(error => this.reportStandalone('warn', '知识库导入失败 错误=%s', error))
+    runFeeds()
+    this.ctx.setInterval(runFeeds, Time.hour)
+    this.ctx.setInterval(() => void this.expireKbCandidates().catch(error => this.reportStandalone('warn', '知识库候选过期处理失败 错误=%s', error)), 10 * Time.minute)
     if (this.blindModeConfig.enabled) {
       this.ctx.setInterval(() => this.reportBlindModeHealth(), this.blindModeConfig.healthReportMinutes * Time.minute)
     }
@@ -251,6 +311,11 @@ export class InterludeService {
 
   /** Enables website visitors; until then web events and web participants are rejected. */
   attachWeb(transport: WebEndpoint) { this.webTransport = transport }
+
+  /** The web adapter revoked an identity (idle g_ code, unused cleanup): a turn already running for it is dropped. */
+  revokeWebVisitor(visitorId: string) {
+    this.bumpGeneration(`participant:${participantIdFor('web', this.telegramEnvironment.botId, visitorId)}`)
+  }
 
   /** Website name check (roadmap 5.2). */
   async reviewVisitorName(name: string) {
@@ -317,6 +382,27 @@ export class InterludeService {
    */
   private sourceAudience(participant?: InterludeParticipant | null): Audience {
     return !participant || this.isOwnerParticipant(participant) ? 'private' : visitorAudience(participantKeyOf(participant))
+  }
+
+  /** A non-owner relationship (website, other Telegram chats): its turns follow the visitor write boundary (roadmap 5.7, S16). */
+  private isVisitorParticipant(participant: InterludeParticipant) {
+    return this.sourceAudience(participant) !== 'private'
+  }
+
+  /**
+   * In-memory generations (roadmap 5.7.2): clearing a story, disabling a participant or revoking an identity bumps
+   * one, and a turn that started under an older value drops its result at commit and before each send.
+   * A restart cancels every in-flight turn anyway, so nothing here needs to persist.
+   */
+  private generations = new Map<string, number>()
+  private generation(key: string) { return this.generations.get(key) ?? 0 }
+  private bumpGeneration(key: string) { this.generations.set(key, this.generation(key) + 1) }
+  private turnGeneration(storyId: string, participantId = '') {
+    return { story: this.generation('all') + this.generation(`story:${storyId}`), participant: participantId ? this.generation(`participant:${participantId}`) : 0 }
+  }
+  private generationCurrent(storyId: string, participantId: string, seen: { story: number; participant: number }) {
+    const now = this.turnGeneration(storyId, participantId)
+    return now.story === seen.story && now.participant === seen.participant
   }
 
   /** journal 只逐条记录访客（非主人）实际收发的消息；主人私聊只以场景摘要出现（roadmap 4.11）。 */
@@ -734,7 +820,13 @@ export class InterludeService {
     const visitorKey = key.trim().replace(/^visitor:/, '')
     const audience = visitorAudience(visitorKey)
     if (audience === 'private') return undefined
-    this.invalidateBufferedNarratives(storyId)
+    const participant = (await this.participants(storyId, true)).find(item => participantKeyOf(item) === visitorKey)
+    if (participant) {
+      // Only this visitor's turn is dropped; the owner and other visitors keep theirs.
+      this.bumpGeneration(`participant:${participant.id}`)
+      const turn = this.bufferedNarrativeTurns.get(participant.id)
+      if (turn) this.dropBufferedTurn(participant.id, turn)
+    } else this.invalidateBufferedNarratives(storyId)
     const now = new Date()
     const placeholder = '[主人已删除访客记录]'
     const targets = [
@@ -744,17 +836,23 @@ export class InterludeService {
       { table: 'interlude_state_patch', patch: { status: 'rejected', proposedValue: placeholder, evidence: '', updatedAt: now } },
     ] as const
     let removed = 0
-    await this.serial(storyId, async () => {
+    // Inside the visitor's own lane too, so a visitor commit that passed its generation check cannot land after this.
+    await this.serial(storyId, () => this.serial(participant ? this.visitorLane(participant.id) : `forget:${visitorKey}`, async () => {
       for (const { table, patch } of targets) {
         const ids = (await this.store.rows(OWNER_VIEWER, table, { storyId, audience })).filter(row => (row.content ?? row.proposedValue) !== placeholder).map(row => row.id)
         if (ids.length) await this.dbSet(table, { id: { $in: ids } }, patch)
         removed += ids.length
       }
-      const participant = (await this.participants(storyId, true)).find(item => participantKeyOf(item) === visitorKey)
       if (participant) await this.dbSet('interlude_intent', { storyId, participantId: participant.id, status: 'pending' }, { status: 'cancelled', summary: placeholder, updatedAt: now })
-    })
+    }))
     const webId = visitorKey.startsWith('web:') ? visitorKey.slice(4) : undefined
     const messages = webId ? await this.dbWrite(async () => (await this.ctx.database.remove('interlude_web_message', { visitorId: webId })).removed) : 0
+    // Forgetting is also revoking (roadmap 5.7.5): the code stops working and its open stream closes.
+    if (webId) {
+      await this.dbWrite(() => this.ctx.database.remove('interlude_web_visitor', { id: webId }))
+      this.webTransport?.revoke(webId)
+      this.revokeWebVisitor(webId)
+    }
     await this.journal.forget(visitorKey)
     return { audience, removed, messages }
   }
@@ -791,6 +889,23 @@ export class InterludeService {
     }
     await this.journal.rebuild(visitorKey, name, lines)
     return { key: visitorKey, count: lines.length }
+  }
+
+  /** Logs and relays an operational warning to the owner's private chat; never fails the caller. */
+  private alertOwner(message: string) {
+    this.reportStandalone('warn', '%s', message)
+    void this.ownerBot()?.sendMessage(this.telegramEnvironment.ownerChatId, message).catch(() => undefined)
+  }
+
+  /** /doctor (roadmap 阶段 6): today's non-owner turns, open approvals and recent warnings. */
+  async healthStats() {
+    return {
+      quota: this.quota.status(),
+      pendingApprovals: (await this.approvals.pending()).length,
+      errors: this.recentErrors.recent(3),
+      errorCount: this.recentErrors.countSince(24 * 3600_000),
+      blind: this.blindModeConfig.enabled,
+    }
   }
 
   /** /doctor: database size (main file, WAL excluded) and visitor counts. */
@@ -844,9 +959,7 @@ export class InterludeService {
         const state = normalizeParticipantState(participant.state)
         if (!state.relationshipOverlay) continue
         participantCount++
-        await this.dbSet('interlude_participant', { id: participant.id }, {
-          state: { ...state, relationshipOverlay: undefined }, updatedAt: now,
-        })
+        await this.patchParticipantState(participant.id, () => ({ relationshipOverlay: undefined }), now)
       }
     }
 
@@ -922,7 +1035,7 @@ export class InterludeService {
     const tables = [
       'interlude_script_entry', 'interlude_memory', 'interlude_intent',
       'interlude_scene', 'interlude_arc', 'interlude_fact', 'interlude_state_patch', 'interlude_overlay_snapshot', 'interlude_web_observation',
-      'interlude_participant', 'interlude_story',
+      'interlude_participant', 'interlude_story', 'interlude_kb_candidate',
     ] as const
     let removed = 0
     let logicallyCleared = 0
@@ -1045,7 +1158,7 @@ export class InterludeService {
         metadata: { groupId, senderId, senderName, channelId: session.channelId },
       }, now, '', groupAudience(groupId))
       this.journal.message(groupParticipantKey(groupId), `群 ${normalizeGroupId(groupId)}`, { at: now, speaker: senderName, text: session.content })
-      await this.pauseAutomaticAdvanceAfterUserMessage(current.id, now)
+      // Group turns follow the visitor write boundary (roadmap 5.7.4): the main schedule is not touched.
     })
     this.bufferGroupMessage(story, rule, session, { senderId, senderName, content: session.content, occurredAt: now, direction: 'user' }, mentionedBot, quotedBot)
     this.reportOperation('summary', 'info', story, 'user-message', '收到群聊消息 群=%s 发送者=%s', groupId, senderId)
@@ -1092,7 +1205,9 @@ export class InterludeService {
       this.reportOperation('diagnostic', 'info', story, 'user-message', '用户消息内容：%s', userInput.content.slice(0, this.config.logging.previewLength))
     }
 
-    const accepted = await this.serial(story.id, async () => {
+    // A visitor's arrival is recorded in its own lane, so a background pass holding the story lock cannot delay it.
+    const lane = this.isVisitorParticipant(participant) ? this.visitorLane(participant.id) : story.id
+    const accepted = await this.serial(lane, async () => {
       const current = await this.getStory(story.id)
       const currentParticipant = await this.getParticipant(participant!.id)
       if (!currentParticipant || currentParticipant.status !== 'active') return undefined
@@ -1114,7 +1229,8 @@ export class InterludeService {
       this.journalMessage(current, incomingParticipant, true, userInput.content, now)
       // Messages are persisted at arrival. The model request itself is
       // debounced below, so a burst can become one coherent writing turn.
-      await this.pauseAutomaticAdvanceAfterUserMessage(current.id, now, true)
+      // Only the owner's chat touches the main schedule; visitor turns never write interlude_story (S16).
+      if (!this.isVisitorParticipant(incomingParticipant)) await this.pauseAutomaticAdvanceAfterUserMessage(current.id, now, true)
       return { story: current, participant: incomingParticipant, now, superseded }
     })
     if (!accepted) return false
@@ -1156,7 +1272,8 @@ export class InterludeService {
   private async flushGroupTurn(key: string, revision: number) {
     const turn = this.bufferedGroupTurns.get(key)
     if (!turn || turn.revision !== revision || this.databaseResetting) return
-    if (this.narratingStories.has(turn.storyId)) {
+    // One call per group at a time; other groups, visitors and the owner are not waited for (roadmap 5.7.4).
+    if (turn.running) {
       turn.timer = this.ctx.setTimeout(() => void this.flushGroupTurn(key, revision), 250)
       return
     }
@@ -1197,6 +1314,12 @@ export class InterludeService {
       if (!turn.messages.length && !turn.timer) this.bufferedGroupTurns.delete(key)
       return
     }
+    // A full visitor queue makes the group stay quiet this time rather than wait (roadmap 5.7.4).
+    if (!this.visitorSlots.accepts(`tg-group:${turn.groupId}`)) {
+      this.reportOperation('standard', 'info', story, 'user-message', '访客回合排队已满，跳过群发言 群=%s', turn.groupId)
+      if (!turn.messages.length && !turn.timer) this.bufferedGroupTurns.delete(key)
+      return
+    }
     // Group turns are public; they count against the daily quota only when Alice would actually speak.
     if (!this.quota.take()) {
       this.reportOperation('standard', 'info', story, 'user-message', '今日非主人轮数已用完，跳过群发言 群=%s', turn.groupId)
@@ -1204,13 +1327,21 @@ export class InterludeService {
       return
     }
     this.reportOperation('standard', 'info', story, 'user-message', '群聊消息准备进入主叙事 群=%s 模式=%s 意愿=%s', turn.groupId, turn.rule.responseMode, willingness.state.score.toFixed(3))
-    this.narratingStories.add(turn.storyId)
+    turn.running = true
+    const seen = this.turnGeneration(story.id)
+    const cursorKey = `group.cursor:${story.id}:${turn.groupId}`
+    const lane = `group:${key}`
+    let release: (() => void) | undefined
     try {
-      const snapshot = await this.serial(story.id, async () => {
+      release = await this.visitorSlots.acquire(`tg-group:${turn.groupId}`)
+      if (this.databaseResetting || !this.generationCurrent(story.id, '', seen)) return
+      const snapshot = await this.serial(lane, async () => {
         const current = await this.getStory(story.id)
         const contextMessages = await this.groupMessages(current.id, turn.groupId, turn.rule.contextLimit)
         const now = new Date()
-        return { story: current, from: narrativeCursor(current, now), now, contextMessages }
+        // A group keeps its own cursor (like a visitor's participant cursor), never story.cursorAt.
+        const main = narrativeCursor(current, now), own = toDate(this.ctx.database.getMeta(cursorKey))
+        return { story: current, from: own && own > main && own <= now ? own : main, now, contextMessages }
       })
       const groupContext: GroupContext = {
         groupId: turn.groupId, channelId: turn.channelId, label: turn.rule.label,
@@ -1219,8 +1350,8 @@ export class InterludeService {
       }
       const userMessage = batch.map((message, index) => `[群聊连续消息 ${index + 1}，发送者 ${message.senderId}]\n${message.content}`).join('\n\n')
       const { decision, succeeded } = await this.tryDecide(snapshot.story, null, 'user-message', snapshot.from, snapshot.now, userMessage, [], [], groupContext)
-      const result = await this.serial(story.id, async () => {
-        if (this.databaseResetting || !succeeded) return { content: '', messages: [] as OutgoingMessageDraft[], entry: undefined as ScriptEntry | undefined }
+      const result = await this.serial(lane, async () => {
+        if (this.databaseResetting || !succeeded || !this.generationCurrent(story.id, '', seen)) return { content: '', messages: [] as OutgoingMessageDraft[], entry: undefined as ScriptEntry | undefined }
         const current = await this.getStory(story.id)
         const messages = await this.persistDecision(current, null, decision, snapshot.from, snapshot.now, false, 'user-message', [], groupAudience(turn.groupId))
         const content = normalizeGroupVisibleReply(decision.groupReply, decision.interaction, this.config.runtime.maxMessageCharacters)
@@ -1230,11 +1361,10 @@ export class InterludeService {
           occurredAt: snapshot.now.toISOString(),
           metadata: { groupId: turn.groupId, channelId: turn.channelId }, delivery: 'pending',
         }, snapshot.now, '', groupAudience(turn.groupId)) : undefined
-        await this.dbSet('interlude_story', { id: current.id }, { cursorAt: snapshot.now, updatedAt: new Date() })
-        if (succeeded) await this.scheduleConversationFollowUpsAfterTurn(current.id, snapshot.now, decision.interaction)
+        this.ctx.database.setMeta(cursorKey, snapshot.now.toISOString())
         return { content, messages, entry }
       })
-      if (result.content) {
+      if (result.content && this.generationCurrent(story.id, '', seen)) {
         this.groupWillingness.set(key, consumeGroupWillingness(this.groupWillingness.get(key), turn.rule.willingness, Date.now()))
         const { sent, total } = await this.sendGroupMessage(snapshot.story, turn.channelId, result.content)
         if (result.entry) {
@@ -1249,7 +1379,8 @@ export class InterludeService {
     } catch (error) {
       this.report('warn', story, 'user-message', '群聊主叙事失败，保持静默 群=%s 错误=%s', turn.groupId, error)
     } finally {
-      this.narratingStories.delete(turn.storyId)
+      release?.()
+      turn.running = false
       if (!turn.messages.length && !turn.timer) this.bufferedGroupTurns.delete(key)
     }
   }
@@ -1308,6 +1439,7 @@ export class InterludeService {
     const existing = this.bufferedNarrativeTurns.get(key)
     const turn: BufferedNarrativeTurn = existing ?? {
       storyId: story.id, participantId: participant.id, messages: [], nextRevision: 0, obsoleteRequestIds: new Set(),
+      visitor: this.isVisitorParticipant(participant), slotKey: participantKeyOf(participant),
     }
     if (turn.inFlightRequestId !== undefined && shouldSupersedeNarrativeRequest(turn.inFlightRequestId, turn.firstMessageCommittedRequestId, turn.obsoleteRequestIds)) {
       turn.obsoleteRequestIds.add(turn.inFlightRequestId)
@@ -1315,12 +1447,69 @@ export class InterludeService {
     }
     turn.messages.push({ content, occurredAt: now, supersededIntents, imageSources })
     turn.latestReply = reply
+    this.turnTyping(turn, true)
     if (turn.timer) turn.timer()
     const revision = ++turn.nextRevision
     const delay = Math.max(0, this.config.runtime.userMessageDebounceSeconds ?? 2) * Time.second
     turn.timer = this.ctx.setTimeout(() => void this.flushBufferedNarrative(key, revision), delay)
     this.bufferedNarrativeTurns.set(key, turn)
     this.reportOperation('diagnostic', 'debug', story, 'user-message', '短时消息合并 参与者=%s 待处理=%d 等待=%dms', participant.id, turn.messages.length, delay)
+  }
+
+  /** Whether a non-owner message would get a turn; a visitor with a turn already buffered is always merged into it. */
+  acceptsVisitorTurn(participantKey: string) {
+    for (const turn of this.bufferedNarrativeTurns.values()) if (turn.slotKey === participantKey) return true
+    // Claimed now, consumed when the turn queues for its slot after the merge window (roadmap 5.7.3).
+    return this.visitorSlots.hold(participantKey)
+  }
+
+  /** The message was not taken after all; its place goes back unless a turn of this visitor still needs it. */
+  releaseVisitorHold(participantKey: string) {
+    for (const turn of this.bufferedNarrativeTurns.values()) if (turn.slotKey === participantKey) return
+    this.visitorSlots.releaseHold(participantKey)
+  }
+
+  /** The lane a visitor's arrival, snapshot and commit run in; the story lock stays with the owner and background. */
+  private visitorLane(participantId: string) { return `participant:${participantId}` }
+
+  /**
+   * Typing follows the turn (roadmap 5.7.3): on while queued or generating, refreshed before the channel's own
+   * timeout, off when the turn ends or is dropped. A sent bubble also clears it on the web side.
+   */
+  private turnTyping(turn: BufferedNarrativeTurn, active: boolean) {
+    turn.typingBeat?.()
+    turn.typingBeat = undefined
+    turn.latestReply?.typing?.(active)
+    if (!active || !turn.latestReply?.typing) return
+    const beat = () => {
+      turn.typingBeat = this.ctx.setTimeout(() => {
+        turn.latestReply?.typing?.(true)
+        beat()
+      }, 20 * Time.second)
+    }
+    beat()
+  }
+
+  /** Forget a buffered turn: timer, in-flight request, slot and typing all end here. */
+  private dropBufferedTurn(key: string, turn: BufferedNarrativeTurn) {
+    if (turn.timer) turn.timer()
+    turn.timer = undefined
+    if (turn.inFlightRequestId !== undefined) turn.obsoleteRequestIds.add(turn.inFlightRequestId)
+    turn.slot?.()
+    turn.slot = undefined
+    this.turnTyping(turn, false)
+    if (this.bufferedNarrativeTurns.get(key) === turn) this.bufferedNarrativeTurns.delete(key)
+  }
+
+  /** Queue a visitor turn for a slot; when granted, the latest batch runs (or the pending debounce timer uses it). */
+  private waitForSlot(key: string, turn: BufferedNarrativeTurn) {
+    turn.slotPending = true
+    void this.visitorSlots.acquire(turn.slotKey).then(release => {
+      turn.slotPending = false
+      if (this.databaseResetting || this.bufferedNarrativeTurns.get(key) !== turn) return release()
+      turn.slot = release
+      if (!turn.timer) void this.flushBufferedNarrative(key, turn.nextRevision)
+    })
   }
 
   private signalIncomingInterruption(story: InterludeStory, participant: InterludeParticipant) {
@@ -1428,11 +1617,14 @@ export class InterludeService {
   /** Prevent timers or already-returning model calls from resurrecting data
    * after an administrator resets the story or clears Interlude tables. */
   private invalidateBufferedNarratives(storyId?: string) {
+    this.bumpGeneration(storyId ? `story:${storyId}` : 'all')
+    // Derived from content that is being cleared; the next background advance writes them again.
+    this.ctx.database.deleteMetaPrefix(storyId ? `public.status:${storyId}` : 'public.status')
+    this.ctx.database.deleteMetaPrefix(storyId ? `public.status.source:${storyId}` : 'public.status.source')
+    this.ctx.database.deleteMetaPrefix(storyId ? `group.cursor:${storyId}:` : 'group.cursor:')
     for (const [key, turn] of this.bufferedNarrativeTurns) {
       if (storyId && turn.storyId !== storyId) continue
-      if (turn.timer) turn.timer()
-      if (turn.inFlightRequestId) turn.obsoleteRequestIds.add(turn.inFlightRequestId)
-      this.bufferedNarrativeTurns.delete(key)
+      this.dropBufferedTurn(key, turn)
     }
     // Group turns have their own debounce timers. They must be cancelled by
     // the same reset/purge path, otherwise an old buffered group message can
@@ -1455,11 +1647,9 @@ export class InterludeService {
   /** True while a live or debounced conversation should take priority over background work. */
   private hasPendingNarrative(storyId: string) {
     if (this.narratingStories.has(storyId)) return true
+    // Visitor and group turns only read a snapshot of the main timeline (S16), so they never hold the background back (S11).
     for (const turn of this.bufferedNarrativeTurns.values()) {
-      if (turn.storyId === storyId && (turn.messages.length || turn.timer || turn.inFlightRequestId)) return true
-    }
-    for (const turn of this.bufferedGroupTurns.values()) {
-      if (turn.storyId === storyId && (turn.messages.length || turn.timer)) return true
+      if (!turn.visitor && turn.storyId === storyId && (turn.messages.length || turn.timer || turn.inFlightRequestId)) return true
     }
     return false
   }
@@ -1468,20 +1658,34 @@ export class InterludeService {
     if (this.databaseResetting) return
     const turn = this.bufferedNarrativeTurns.get(key)
     if (!turn || turn.nextRevision !== revision) return
-    // One shared story has one narrator at a time. If another relationship is
-    // currently waiting on the provider, keep this batch intact and retry
-    // shortly instead of taking an inconsistent cursor snapshot.
-    if (this.narratingStories.has(turn.storyId)) {
+    if (turn.visitor) {
+      // A visitor runs one turn at a time in its own lane (its due plan included) and needs a concurrency slot;
+      // other visitors, the owner and the background are not waited for (roadmap 5.7.3).
+      if (turn.inFlightRequestId !== undefined || this.visitorDueRunning.has(turn.participantId)) {
+        turn.timer = this.ctx.setTimeout(() => void this.flushBufferedNarrative(key, revision), 250)
+        return
+      }
+      if (!turn.slot) {
+        turn.timer = undefined
+        if (!turn.slotPending) this.waitForSlot(key, turn)
+        return
+      }
+    } else if (this.narratingStories.has(turn.storyId)) {
+      // The owner's chat and the background share one narrator: keep this batch intact and retry shortly
+      // instead of taking an inconsistent cursor snapshot.
       turn.timer = this.ctx.setTimeout(() => void this.flushBufferedNarrative(key, revision), 250)
       return
     }
-    this.narratingStories.add(turn.storyId)
+    if (!turn.visitor) this.narratingStories.add(turn.storyId)
     turn.timer = undefined
     const batch = turn.messages.splice(0)
     if (!batch.length) {
-      this.narratingStories.delete(turn.storyId)
+      if (!turn.visitor) this.narratingStories.delete(turn.storyId)
+      turn.slot?.()
+      turn.slot = undefined
       return
     }
+    const lane = turn.visitor ? this.visitorLane(turn.participantId) : turn.storyId
     const requestId = revision
     const requestStartedAt = Date.now()
     turn.inFlightRequestId = requestId
@@ -1490,14 +1694,19 @@ export class InterludeService {
       // Snapshot only the lightweight decision inputs under the story lock.
       // The network request stays outside it, so a new user message can be
       // recorded immediately and invalidate this request when appropriate.
-      const snapshot = await this.serial(turn.storyId, async () => {
+      const snapshot = await this.serial(lane, async () => {
         const story = await this.getStory(turn.storyId)
         const participant = await this.getParticipant(turn.participantId)
         if (!participant || participant.status !== 'active' || story.status !== 'active') return undefined
         const now = new Date()
+        const visitor = this.isVisitorParticipant(participant)
+        // A visitor turn claims only its own intents; global ones wait for an owner or background turn (S16).
         const due = (await this.dueIntents(story.id, now))
-          .filter(intent => !intent.participantId || intent.participantId === participant.id)
-        return { story, participant, from: narrativeCursor(story, now), now, due }
+          .filter(intent => intent.participantId === participant.id || !visitor && !intent.participantId)
+        return {
+          story, participant, visitor, now, due, seen: this.turnGeneration(story.id, participant.id),
+          from: visitor ? participantCursor(story, participant, now) : narrativeCursor(story, now),
+        }
       })
       if (!snapshot) return
 
@@ -1511,15 +1720,17 @@ export class InterludeService {
         return
       }
       const superseded = batch.flatMap(message => message.supersededIntents)
-      const { decision, succeeded, effectiveNow, immediateObservations, toolCalls, toolTurnId: turnId, sawVisitorRecords } = await this.tryDecide(
+      const { decision, succeeded, effectiveNow, immediateObservations, toolCalls, toolTurnId: turnId, sawVisitorRecords, error: turnError } = await this.tryDecide(
         snapshot.story, snapshot.participant, 'user-message', snapshot.from, snapshot.now, userMessage, snapshot.due, superseded, undefined, images,
+        () => turn.obsoleteRequestIds.has(requestId) || !this.generationCurrent(turn.storyId, turn.participantId, snapshot.seen),
       )
       toolTurnId = turnId
       if (succeeded) await this.waitFirstBubbleTyping(decision, requestStartedAt, () => turn.obsoleteRequestIds.has(requestId))
 
-      const result = await this.serial(turn.storyId, async () => {
+      const result = await this.serial(lane, async () => {
         if (this.databaseResetting) return { obsolete: true, requeue: false, messages: [] as OutgoingMessageDraft[] }
         if (turn.obsoleteRequestIds.has(requestId)) return { obsolete: true, requeue: true, messages: [] as OutgoingMessageDraft[] }
+        if (!this.generationCurrent(turn.storyId, turn.participantId, snapshot.seen)) return { obsolete: true, requeue: false, messages: [] as OutgoingMessageDraft[] }
         const current = await this.getStory(turn.storyId)
         const currentParticipant = await this.getParticipant(turn.participantId)
         if (!currentParticipant || currentParticipant.status !== 'active' || current.status !== 'active') {
@@ -1538,12 +1749,14 @@ export class InterludeService {
         if (commitsFirstReply) turn.firstMessageCommittedRequestId = requestId
         const messages = await this.persistDecision(current, currentParticipant, decision, snapshot.from, effectiveNow, true, 'user-message', [], undefined, sawVisitorRecords)
         if (succeeded) {
-          await this.dbSet('interlude_story', { id: current.id }, { cursorAt: effectiveNow, updatedAt: now })
-          if (snapshot.due.length) await this.dbSet('interlude_intent', { id: { $in: snapshot.due.map(intent => intent.id) } }, { status: 'completed', updatedAt: now })
+          if (snapshot.visitor) await this.patchParticipantState(currentParticipant.id, () => ({ cursorAt: effectiveNow.toISOString() }), now)
+          else await this.dbSet('interlude_story', { id: current.id }, { cursorAt: effectiveNow, updatedAt: now })
+          // Conditional on pending: an intent another path already finished is not claimed twice.
+          if (snapshot.due.length) await this.dbSet('interlude_intent', { id: { $in: snapshot.due.map(intent => intent.id) }, status: 'pending' }, { status: 'completed', updatedAt: now })
         } else {
           await this.scheduleNarrativeRetry(current.id, currentParticipant.id, now)
         }
-        if (succeeded) await this.scheduleConversationFollowUpsAfterTurn(current.id, effectiveNow, decision.interaction, currentParticipant.id)
+        if (succeeded && !snapshot.visitor) await this.scheduleConversationFollowUpsAfterTurn(current.id, effectiveNow, decision.interaction, currentParticipant.id)
         this.reportOperation('diagnostic', 'debug', current, 'user-message', '写作回合统计 参与者=%s 合并消息=%d 成功=%s 可见消息=%d', currentParticipant.id, batch.length, succeeded, messages.length)
         return { obsolete: false, requeue: false, messages }
       })
@@ -1553,11 +1766,20 @@ export class InterludeService {
         this.reportOperation('standard', 'info', snapshot.story, 'user-message', '已丢弃过期主模型结果 参与者=%s 请求=%d', snapshot.participant.id, requestId)
         return
       }
-      if (this.canHandleParticipant(snapshot.participant)) {
-        await this.sendOutgoingMessages(snapshot.story, result.messages, snapshot.participant, turn.latestReply)
+      // The owner hears that no model is available right now (roadmap 12.5); the persisted retry still runs.
+      if (!succeeded && !snapshot.visitor && turnError instanceof LlmError && turnError.kind === 'unavailable') {
+        await turn.latestReply?.send(`（模型暂不可用：候选都在冷却、额度或预算之外${turnError.retryAt ? `，最早 ${formatLogTime(new Date(turnError.retryAt), snapshot.story.setting.timezone)} 恢复` : ''}。稍后会自动重试，/route 查看详情。）`).catch(() => undefined)
+      }
+      if (this.canHandleParticipant(snapshot.participant) && this.generationCurrent(turn.storyId, turn.participantId, snapshot.seen)) {
+        await this.sendOutgoingMessages(snapshot.story, result.messages, snapshot.participant, turn.latestReply,
+          () => !this.generationCurrent(turn.storyId, turn.participantId, snapshot.seen))
       }
       // Approval buttons follow Alice's reply; requests from a failed turn are dropped in finally.
       if (toolTurnId && succeeded) await this.activateApprovals(toolTurnId)
+      if (succeeded && !snapshot.visitor && this.isOwnerParticipant(snapshot.participant)) {
+        await this.takeInterviewAnswer(snapshot.story, batch.map(message => message.content).join('\n'))
+          .catch(error => this.reportStandalone('warn', '采访回答处理失败 错误=%s', error))
+      }
       this.scheduleCompaction(turn.storyId)
     } catch (error) {
       this.reportStandalone('warn', '合并写作任务失败：参与者=%s 错误=%s', turn.participantId, error)
@@ -1566,10 +1788,19 @@ export class InterludeService {
       if (turn.inFlightRequestId === requestId) {
         turn.inFlightRequestId = undefined
         turn.firstMessageCommittedRequestId = undefined
-        this.narratingStories.delete(turn.storyId)
+        if (!turn.visitor) this.narratingStories.delete(turn.storyId)
       }
       turn.obsoleteRequestIds.delete(requestId)
-      if (!turn.messages.length && !turn.timer && !turn.inFlightRequestId) this.bufferedNarrativeTurns.delete(key)
+      // The slot goes back after every run; leftover messages queue again behind other visitors (fairness).
+      turn.slot?.()
+      turn.slot = undefined
+      if (!turn.messages.length && !turn.timer && turn.inFlightRequestId === undefined && !turn.slotPending) {
+        this.turnTyping(turn, false)
+        if (this.bufferedNarrativeTurns.get(key) === turn) this.bufferedNarrativeTurns.delete(key)
+      } else if (turn.messages.length && !turn.timer && !turn.slotPending && turn.visitor) {
+        // Messages that arrived during this run: start the next one now instead of waiting for nothing.
+        void this.flushBufferedNarrative(key, turn.nextRevision)
+      }
     }
   }
 
@@ -1627,6 +1858,8 @@ export class InterludeService {
         this.reportStandaloneOperation('diagnostic', 'debug', '后台扫描跳过：没有可处理的活动主剧本')
         return
       }
+      // An interview answer whose draft failed earlier (roadmap 4.10.6).
+      void this.runPendingAnswer(story).catch(error => this.reportStandalone('warn', '采访草稿失败 错误=%s', error))
       if (this.hasPendingNarrative(story.id)) {
         // A split-message is an already-decided typing fragment. It may start
         // transport while another relationship is waiting, but an incoming
@@ -1643,6 +1876,7 @@ export class InterludeService {
         formatLogTime(story.cursorAt, story.setting.timezone), formatLogTime(toDate(story.state.automation?.nextAdvanceAt), story.setting.timezone))
       const messages = await this.advanceStory(story, false)
       if (messages.length) await this.sendScheduledMessages(story, messages)
+      await this.scheduleInterview(story, new Date()).catch(error => this.reportStandalone('warn', '采访安排失败 错误=%s', error))
       this.reportOperation('diagnostic', 'debug', story, 'advance', '后台扫描完成 耗时=%dms 已投递=%d', Date.now() - startedAt, messages.length)
     } finally {
       this.sweepRunning = false
@@ -1718,12 +1952,19 @@ export class InterludeService {
     // A due plan is itself a complete writing turn: it fills the old cursor→now
     // gap and then decides the plan. Avoid a preceding ordinary advance, which
     // would make the next request write the same now→now moment again.
-    const hasNarrativeDue = due.length > 0
+    // A visitor's due plan runs in that visitor's own scope (S16) and fills none of the main gap.
+    const visitorIds = new Set<string>()
+    for (const id of new Set(due.map(intent => intent.participantId).filter(Boolean))) {
+      const owner = await this.getParticipant(id)
+      if (owner && this.isVisitorParticipant(owner)) visitorIds.add(id)
+    }
+    const hasNarrativeDue = due.some(intent => !visitorIds.has(intent.participantId))
     if (elapsed > 0 && !hasNarrativeDue && (force || (automaticDue && !pausedForConversation))) {
       const followUpParticipantId = dueFollowUps.length ? story.state.automation?.conversationFollowUpParticipantId : ''
       const candidate = followUpParticipantId ? await this.getParticipant(followUpParticipantId) : undefined
       // Website visitors get no unprompted messages (roadmap §5.5); their lull becomes an ordinary advance.
-      const followUpParticipant = candidate && this.canContactParticipant(candidate) ? candidate : undefined
+      // Only the owner's chat can carry a main-line follow-up; other chats are visitor turns (roadmap 12.3).
+      const followUpParticipant = candidate && this.canContactParticipant(candidate) && !this.isVisitorParticipant(candidate) ? candidate : undefined
       const phase: NarrativeRequest['phase'] = followUpParticipant?.status === 'active'
         ? 'conversation-follow-up'
         : 'advance'
@@ -1735,27 +1976,40 @@ export class InterludeService {
         messages.push(...await this.persistDecision(story, followUpParticipant ?? null, decision, from, now, permitMessages, phase, [], undefined, sawVisitorRecords))
         await this.dbSet('interlude_story', { id: story.id }, { cursorAt: now, updatedAt: now })
         advanced = true
+        this.schedulePublicStatus(story.id)
       }
     }
 
-    const dueBatches = groupDueIntents(due)
+    // A visitor's due plans run in its own lane and slot, after this pass releases the story lock (roadmap 5.7.3).
+    const dueBatches: NarrativeIntent[][] = []
+    for (const batch of groupDueIntents(due)) {
+      const id = batch[0]?.participantId || ''
+      const owner = id && visitorIds.has(id) ? await this.getParticipant(id) : undefined
+      if (owner?.status === 'active') this.dispatchVisitorDue(story.id, owner, batch)
+      else dueBatches.push(batch)
+    }
     // One shared story has one clock. Process one relationship branch per
     // sweep so another branch cannot trigger a duplicate now→now scene.
     const dueBatch = dueBatches[0]
-    if (dueBatch) {
+    // Each batch is one relationship branch. This keeps prompts private
+    // while still draining every plan that was already due this sweep.
+    const dueParticipantId = dueBatch?.[0]?.participantId || ''
+    const dueParticipant = dueParticipantId ? await this.getParticipant(dueParticipantId) : undefined
+    if (dueBatch && dueParticipantId && dueParticipant?.status !== 'active') {
+      // The identity is gone or paused: stop here rather than fall into the global (owner-context) branch.
+      await this.dbSet('interlude_intent', { id: { $in: dueBatch.map(intent => intent.id) }, status: 'pending' }, { status: 'cancelled', updatedAt: now })
+      this.reportOperation('standard', 'info', story, 'intent-due', '到期计划的参与者已不存在或已暂停，已取消 数量=%d 参与者=%s', dueBatch.length, dueParticipantId)
+    } else if (dueBatch) {
       const current = await this.getStory(story.id)
       // 如果本轮没有先做 automatic advance，到期意图也必须从故事游标
       // 补写到现在；否则“延迟回复到点”会漏掉中间这段角色生活。
       const dueFrom = narrativeCursor(current, now)
-      // Each batch is one relationship branch. This keeps prompts private
-      // while still draining every plan that was already due this sweep.
-      const dueParticipantId = dueBatch[0]?.participantId || ''
-      const dueParticipant = dueParticipantId ? await this.getParticipant(dueParticipantId) : undefined
       this.reportOperation('standard', 'info', current, 'intent-due',
         '即将处理到期计划 数量=%d 类型=%s 参与者=%s', dueBatch.length, Array.from(new Set(dueBatch.map(intent => intent.type))).join(','), dueParticipant?.id || '全局')
       const { decision, succeeded, toolCalls, toolTurnId, sawVisitorRecords } = await this.tryDecide(current, dueParticipant ?? null, 'intent-due', dueFrom, now, undefined, dueBatch)
       const permitMessages = this.config.runtime.allowProactiveMessages || dueBatch.some(intent => intent.payload?.userInitiated === true)
       if (dueParticipant) await this.recordToolActivity(current.id, dueParticipant, toolCalls, now)
+      const firstNew = messages.length
       messages.push(...await this.persistDecision(current, dueParticipant ?? null, decision, dueFrom, now, permitMessages, 'intent-due', dueBatch, undefined, sawVisitorRecords))
       // Here the buttons may arrive just before Alice's reply, which the caller sends after this pass.
       if (toolTurnId) {
@@ -1764,6 +2018,13 @@ export class InterludeService {
       }
       if (succeeded) {
         await this.dbSet('interlude_story', { id: current.id }, { cursorAt: now, updatedAt: now })
+        const interview = dueBatch.find(intent => intent.type === 'interview')
+        if (interview && dueParticipant && this.isOwnerParticipant(dueParticipant)) {
+          // Only a turn that actually wrote the owner a message has asked anything.
+          const entryIds = messages.slice(firstNew).filter(message => message.participantId === dueParticipant.id && message.entryId).map(message => message.entryId!)
+          if (entryIds.length) this.openInterview(interview, now, entryIds)
+          else this.reportOperation('standard', 'info', current, 'intent-due', '采访回合没有发出消息，这次不等回答')
+        }
         const ordinaryDueIds = dueBatch.filter(intent => intent.type !== 'follow-up-commitment').map(intent => intent.id)
         if (ordinaryDueIds.length) await this.dbSet('interlude_intent', { id: { $in: ordinaryDueIds } }, { status: 'completed', updatedAt: now })
         if (dueBatch.some(intent => intent.type === 'delayed-reply')) {
@@ -1798,14 +2059,83 @@ export class InterludeService {
     return messages
   }
 
-  private async decide(story: InterludeStory, participant: InterludeParticipant | null, phase: NarrativeRequest['phase'], from: Date, now: Date, userMessage: string | undefined, dueIntents: NarrativeIntent[], supersededIntents: NarrativeIntent[] = [], groupContext?: GroupContext, images: NarrativeImage[] = [], extraWebContext: WebObservation[] = [], outputRecovery = false, tools?: TurnToolSession, visitorDigest: VisitorNote[] = []) {
+  /**
+   * A visitor's due plan (delayed reply, retry) inside that visitor's scope (roadmap 5.7.2, 5.7.3): it waits for a
+   * concurrency slot, runs in the visitor's lane, starts at the participant cursor, claims only these intents
+   * (conditionally on pending) and leaves story.cursorAt and the main schedule alone.
+   */
+  private dispatchVisitorDue(storyId: string, participant: InterludeParticipant, batch: NarrativeIntent[]) {
+    const id = participant.id
+    const live = this.bufferedNarrativeTurns.get(id)
+    // A live turn of this visitor claims its own due plans itself.
+    if (this.visitorDueRunning.has(id) || live && (live.messages.length || live.timer || live.inFlightRequestId !== undefined || live.slotPending || live.slot)) return
+    // Queue full: the plan stays pending for the next sweep instead of joining an unbounded wait.
+    if (!this.visitorSlots.hold(participantKeyOf(participant))) return
+    this.visitorDueRunning.add(id)
+    void this.runVisitorDue(storyId, participant, batch)
+      .catch(error => this.reportStandalone('warn', '访客到期计划失败 参与者=%s 错误=%s', id, error))
+      .finally(() => this.visitorDueRunning.delete(id))
+  }
+
+  private async runVisitorDue(storyId: string, participant: InterludeParticipant, batch: NarrativeIntent[]) {
+    const release = await this.visitorSlots.acquire(participantKeyOf(participant))
+    try {
+      if (this.databaseResetting) return
+      const lane = this.visitorLane(participant.id)
+      const snapshot = await this.serial(lane, async () => {
+        const story = await this.getStory(storyId)
+        const current = await this.getParticipant(participant.id)
+        if (!current || current.status !== 'active' || story.status !== 'active') return undefined
+        const pending = new Set((await this.dbGet('interlude_intent', { id: { $in: batch.map(intent => intent.id) }, status: 'pending' })).map(row => row.id))
+        const claimed = batch.filter(intent => pending.has(intent.id))
+        if (!claimed.length) return undefined
+        const now = new Date()
+        return { story, participant: current, claimed, now, seen: this.turnGeneration(story.id, current.id), from: participantCursor(story, current, now) }
+      })
+      if (!snapshot) return
+      const { story, claimed, now, seen, from } = snapshot
+      this.reportOperation('standard', 'info', story, 'intent-due',
+        '即将处理访客到期计划 数量=%d 类型=%s 参与者=%s', claimed.length, Array.from(new Set(claimed.map(intent => intent.type))).join(','), participant.id)
+      const { decision, succeeded } = await this.tryDecide(story, snapshot.participant, 'intent-due', from, now, undefined, claimed, [], undefined, [],
+        () => !this.generationCurrent(story.id, participant.id, seen))
+      const messages = await this.serial(lane, async () => {
+        if (this.databaseResetting || !this.generationCurrent(story.id, participant.id, seen)) return []
+        const current = await this.getParticipant(participant.id)
+        if (!current || current.status !== 'active') return []
+        const permitMessages = this.config.runtime.allowProactiveMessages || claimed.some(intent => intent.payload?.userInitiated === true)
+        const drafts = await this.persistDecision(story, current, decision, from, now, permitMessages, 'intent-due', claimed)
+        if (succeeded) {
+          await this.patchParticipantState(current.id, () => ({ cursorAt: now.toISOString() }), now)
+          const ordinaryDueIds = claimed.filter(intent => intent.type !== 'follow-up-commitment').map(intent => intent.id)
+          if (ordinaryDueIds.length) await this.dbSet('interlude_intent', { id: { $in: ordinaryDueIds }, status: 'pending' }, { status: 'completed', updatedAt: now })
+          return drafts
+        }
+        const retries = claimed.filter(intent => intent.type === 'narrative-retry')
+        if (retries.length) {
+          const attempts = Math.max(...retries.map(intent => Number(intent.payload?.attempt) || 0))
+          await this.dbSet('interlude_intent', { id: { $in: retries.map(intent => intent.id) }, status: 'pending' }, { status: 'cancelled', updatedAt: now })
+          await this.scheduleNarrativeRetry(story.id, current.id, now, attempts)
+        }
+        return drafts
+      })
+      if (messages.length && this.generationCurrent(story.id, participant.id, seen)) {
+        await this.sendOutgoingMessages(story, messages, undefined, undefined, () => !this.generationCurrent(story.id, participant.id, seen))
+      }
+    } finally {
+      release()
+    }
+  }
+
+  private async decide(story: InterludeStory, participant: InterludeParticipant | null, phase: NarrativeRequest['phase'], from: Date, now: Date, userMessage: string | undefined, dueIntents: NarrativeIntent[], supersededIntents: NarrativeIntent[] = [], groupContext?: GroupContext, images: NarrativeImage[] = [], extraWebContext: WebObservation[] = [], outputRecovery = false, tools?: TurnToolSession, visitorDigest: VisitorNote[] = [], turn?: { turnId: string; cancelled?: () => boolean }) {
     // 这里是主模型上下文的唯一入口。recentEntries 保留近距离质感，场景、弧线和
     // facts 负责把很长的过去压缩成连续性线索。参与者摘要让模型知道角色
     // 同时还在与谁维系关系，而不是把每个聊天当成独立世界。
     // User and due-intent turns may arrive before the next background sweep.
     // Retire expired consequences here too, while keeping this a cheap local
     // database operation rather than a separate model request.
-    await this.expireActiveConsequences(story.id, now)
+    // A visitor or group turn retires only its own expired consequences; global ones are the main timeline's (S16).
+    const visitorTurn = !!groupContext || !!participant && this.isVisitorParticipant(participant)
+    await this.expireActiveConsequences(story.id, now, visitorTurn ? participant?.id ?? null : undefined)
     const factQuery = createFactQuery(participant, userMessage, dueIntents, supersededIntents)
     const viewer = this.turnViewer(participant, groupContext)
     const [recentEntries, scene, arc, facts, allParticipants, webContext, activeConsequences, overlaySnapshots, followUpCommitments] = await Promise.all([
@@ -1868,6 +2198,7 @@ export class InterludeService {
       .sort((left, right) => left.accessedAt.getTime() - right.accessedAt.getTime())
       .slice(-Math.max(1, this.web.config.maxObservationsInPrompt))
     const refreshContinuity = this.shouldRefreshContinuity(story, phase)
+    const ownerProfile = await this.ownerProfileFor(phase, participant, userMessage, promptEntries, groupContext)
     const draft: NarrativeRequest = {
       phase, refreshContinuity, outputRecovery, story, from, now, userMessage, images,
       participant: phase === 'advance' ? null : participant,
@@ -1886,7 +2217,11 @@ export class InterludeService {
       automaticDeliverySummaries: isAutomaticNarrativePhase(phase)
         ? normalizeStoryState(story.state).automaticDeliverySummaries
         : [],
-      followUpCommitments,
+      followUpCommitments, ownerProfile,
+      // Owner chat turns only (same rule as the visitor digest); public turns drop the field by allowlist.
+      knowledgeGaps: participant && !groupContext && this.isOwnerParticipant(participant) && (phase === 'user-message' || phase === 'intent-due')
+        ? this.gaps.top(5, now).map(gap => ({ topic: gap.topic, count: gap.count, lastAt: gap.lastAt }))
+        : undefined,
     }
     // The context builders are the last step before the model: owner turns
     // wrap visitor records, public turns keep only allowlisted fields.
@@ -1897,11 +2232,29 @@ export class InterludeService {
       ? ownerNarrativeRequest(draft, { keepVisitorRecords: !!participant, digest: visitorDigest })
       : publicNarrativeRequest(draft, {
         accountProfile: account ? { profile: account.profile, relationship: account.relationship } : undefined,
-        publicOwnerProfile: this.memoryConfig.publicOwnerProfile ?? '',
         publicOverlay: await this.publicOverlay(story.id),
+        publicStatus: this.publicStatus(story.id),
       })
     // persistDecision keeps everything written by a turn that read visitor records private.
-    return { decision: await this.narrator.decide(request, tools, this.callTag(viewer, participant, phase)), sawVisitorRecords: !!request.visitorNotes?.length }
+    return { decision: await this.narrator.decide(request, tools, { ...this.callTag(viewer, participant, phase), ...turn }), sawVisitorRecords: !!request.visitorNotes?.length || !!request.knowledgeGaps?.length }
+  }
+
+  /**
+   * <owner_profile> for chat turns (roadmap 4.10.4): the query is this turn's message plus the last three
+   * lines of the conversation. Background advance gets none; it is not talking to anyone.
+   */
+  private async ownerProfileFor(phase: NarrativeRequest['phase'], participant: InterludeParticipant | null, userMessage: string | undefined, entries: ScriptEntry[], groupContext?: GroupContext) {
+    if (phase === 'advance' || !participant && !groupContext) return undefined
+    const lines = groupContext
+      ? groupContext.messages.slice(-3).map(message => message.content)
+      : entries.filter(entry => entry.kind === 'user-message' || entry.kind === 'character-message').slice(-3).map(entry => entry.content)
+    try {
+      return await this.knowledge.profileFor([userMessage ?? '', ...lines], this.memoryConfig.publicOwnerProfile ?? '')
+    } catch (error) {
+      // A broken knowledge directory must not stop the conversation.
+      this.reportStandalone('warn', '知识库读取失败：%s', error instanceof Error ? error.message : String(error))
+      return undefined
+    }
   }
 
   /**
@@ -2032,15 +2385,18 @@ export class InterludeService {
    * finds nothing to change and the command runs at most once.
    */
   async handleCallback(callback: TelegramCallback) {
+    const kb = /^kb:(write|private|drop):(\d{1,12})$/.exec(callback.data)
     const match = /^exec:(approve|deny):(\d{1,12})$/.exec(callback.data)
-    if (!match) return callback.answer()
+    if (!match && !kb) return callback.answer()
     const owner = this.telegramEnvironment.ownerChatId
     const fromOwner = callback.chatType === 'private' && callback.fromId === owner
       && resolveTier('telegram-private', callback.chatId, owner) === 'owner'
     if (!fromOwner) {
-      this.reportStandalone('warn', '拒绝审批回调：不是主人私聊 聊天=%s', callback.chatId)
+      this.reportStandalone('warn', '拒绝按钮回调：不是主人私聊 聊天=%s', callback.chatId)
       return callback.answer('无权操作。')
     }
+    if (kb) return this.handleKbCallback(callback, kb[1] as 'write' | 'private' | 'drop', Number(kb[2]))
+    if (!match) return callback.answer()
     const id = Number(match[2])
     const existing = await this.approvals.get(id)
     if (!existing || existing.chatId !== callback.chatId || existing.messageId !== callback.messageId) return callback.answer('找不到这条审批。')
@@ -2100,6 +2456,191 @@ export class InterludeService {
     this.scheduleDueIntentWake(row.storyId, notBefore)
   }
 
+  /** The asked question, while the owner's answer is still awaited (roadmap 4.10.6). */
+  currentInterview(now = new Date()): OpenInterview | undefined {
+    try {
+      const open = JSON.parse(this.ctx.database.getMeta('kb.interview.open') || 'null') as OpenInterview | null
+      if (!open?.question) return undefined
+      return now.getTime() - new Date(open.askedAt).getTime() < this.knowledgeConfig.interview.candidateTtlHours * Time.hour ? open : undefined
+    } catch { return undefined }
+  }
+
+  private openInterview(intent: NarrativeIntent, now: Date, entryIds: number[]) {
+    const question = typeof intent.payload?.question === 'string' ? intent.payload.question : ''
+    const heading = typeof intent.payload?.heading === 'string' ? intent.payload.heading : question
+    if (!question) return
+    this.ctx.database.setMeta('kb.interview.open', JSON.stringify({ question, heading, askedAt: now.toISOString(), entryIds } satisfies OpenInterview))
+  }
+
+  /** Whether the question reached the owner: no delivery mark means sent; 'unknown' may have arrived. */
+  private async interviewDelivered(open: OpenInterview) {
+    if (!open.entryIds?.length) return true
+    const entries = await this.dbGet('interlude_script_entry', { id: { $in: open.entryIds } }) as Array<{ delivery?: string }>
+    return entries.some(entry => !entry.delivery || entry.delivery === 'sent' || entry.delivery === 'unknown')
+  }
+
+  /**
+   * One interview question a story-local day at most (knowledge.interview.maxPerDay), outside rest windows
+   * and between 10:00 and 22:00, as an owner due intent: Alice asks it in an ordinary owner turn.
+   * force (/kb_interview) skips the daily count and the clock, not the open-question check.
+   */
+  async scheduleInterview(story: InterludeStory, now: Date, force = false): Promise<string> {
+    const config = this.knowledgeConfig.interview
+    if (!force && config.maxPerDay <= 0) return '采访已关闭（knowledge.interview.maxPerDay 为 0）。'
+    if (this.currentInterview(now)) return '上一个问题还在等你回答。'
+    if ((await this.dbGet('interlude_intent', { storyId: story.id, type: 'interview', status: 'pending' })).length) return '已有一个问题排着队。'
+    const timezone = story.setting.timezone, today = calendarDayKey(now, timezone)
+    const day = parseJsonRecord(this.ctx.database.getMeta('kb.interview.day'))
+    const count = day.day === today ? Number(day.count) || 0 : 0
+    if (!force) {
+      if (count >= config.maxPerDay) return '今天已经问过了。'
+      const hour = storyLocalTimeContext(now, timezone).hour
+      if (hour < 10 || hour >= 22 || activeRestWindow(this.autoAdvanceConfig.restWindows, timezone, now)) return '现在不是提问的时间。'
+    }
+    const owner = (await this.participants(story.id)).find(participant => this.isOwnerParticipant(participant))
+    if (!owner) return '还没有主人的私聊参与者。'
+    const asked = parseJsonArray(this.ctx.database.getMeta('kb.interview.asked'))
+    const pick = pickQuestion(asked, this.gaps.top(10, now, 30))
+    if (!pick) return '问题池已经问完，也没有两位以上访客问过的缺口。'
+    const notBefore = new Date(now.getTime() + Time.second)
+    await this.appendIntent(story.id, {
+      type: 'interview', summary: clip(`问主人：${pick.question}`, 300), notBefore: notBefore.toISOString(),
+      // userInitiated: the owner turned the interview on, so this due turn may message the owner without proactive messages.
+      payload: { question: pick.question, heading: pick.heading, userInitiated: true },
+    }, now, owner.id)
+    if (pick.source === 'pool') this.ctx.database.setMeta('kb.interview.asked', JSON.stringify([...asked, pick.id]))
+    else this.gaps.remove(pick.topic)
+    this.ctx.database.setMeta('kb.interview.day', JSON.stringify({ day: today, count: count + 1 }))
+    this.scheduleDueIntentWake(story.id, notBefore)
+    this.reportOperation('standard', 'info', story, 'intent-due', '已安排采访问题 来源=%s', pick.source === 'pool' ? '问题池' : '访客缺口')
+    return `已安排：${pick.question}`
+  }
+
+  /** The owner's first chat turn after the question is the answer; it is drafted outside the turn. */
+  private async takeInterviewAnswer(story: InterludeStory, answer: string) {
+    const open = this.currentInterview()
+    if (!open || !answer.trim()) return
+    // Still being resent (or never arrived): this message cannot be the answer.
+    if (!await this.interviewDelivered(open)) return
+    this.ctx.database.setMeta('kb.interview.open', '')
+    // Kept until a candidate is out, so a timeout or a failed button message is retried by the sweep.
+    this.ctx.database.setMeta(PENDING_ANSWER_KEY, JSON.stringify({ open, answer: clip(answer, 2_000), at: new Date().toISOString(), attempts: 0 } satisfies PendingAnswer))
+    // Drafted outside the turn, so the owner's reply is not held up by a second model call.
+    void this.runPendingAnswer(story).catch(error => this.reportStandalone('warn', '采访草稿失败 错误=%s', error))
+  }
+
+  /** Drafts the stored answer; called right after the answer and again from the sweep after a failure. */
+  private async runPendingAnswer(story: InterludeStory) {
+    let pending: PendingAnswer | undefined
+    try { pending = JSON.parse(this.ctx.database.getMeta(PENDING_ANSWER_KEY) || 'null') ?? undefined } catch { pending = undefined }
+    if (!pending?.answer || this.draftingInterview) return
+    if (pending.attempts >= INTERVIEW_DRAFT_ATTEMPTS) {
+      this.ctx.database.setMeta(PENDING_ANSWER_KEY, '')
+      this.reportStandalone('warn', '采访草稿多次失败，已放弃 问题=%s', pending.open.question)
+      return
+    }
+    this.draftingInterview = true
+    this.ctx.database.setMeta(PENDING_ANSWER_KEY, JSON.stringify({ ...pending, attempts: pending.attempts + 1 }))
+    try {
+      if (await this.draftInterview(story, pending.open, pending.answer)) this.ctx.database.setMeta(PENDING_ANSWER_KEY, '')
+    } catch (error) {
+      this.reportStandalone('warn', '采访草稿失败，稍后重试 错误=%s', error)
+    } finally {
+      this.draftingInterview = false
+    }
+  }
+  private draftingInterview = false
+
+  /** True when the answer is settled (a candidate is out, or there was nothing to keep); false to retry. */
+  private async draftInterview(story: InterludeStory, open: OpenInterview, answer: string) {
+    if (!this.narrator.draftKnowledge) return true
+    const { text } = await this.narrator.draftKnowledge({
+      question: open.question, heading: open.heading, answer, characterName: this.config.storyDefaults.characterName,
+    })
+    if (!text) {
+      this.reportStandaloneOperation('standard', 'info', '采访回答里没有可以公开的内容，不生成候选')
+      return true
+    }
+    const row = await this.kbCandidates.create({ storyId: story.id, question: open.question, heading: open.heading, text }, new Date(), this.knowledgeConfig.interview.candidateTtlHours)
+    try {
+      const bot = this.ownerBot()
+      if (!bot?.sendInlinePrompt) throw new Error('没有可发送按钮的 Telegram bot。')
+      const messageId = await bot.sendInlinePrompt(this.telegramEnvironment.ownerChatId, candidateText(row), [
+        { text: '写入知识库', data: `kb:write:${row.id}` }, { text: '只私下记住', data: `kb:private:${row.id}` }, { text: '不要', data: `kb:drop:${row.id}` },
+      ])
+      await this.kbCandidates.attachMessage(row.id, this.telegramEnvironment.ownerChatId, messageId)
+      return true
+    } catch (error) {
+      // Without buttons the owner cannot decide: drop this row; the stored answer is drafted again later.
+      await this.kbCandidates.discard(row.id, new Date())
+      this.reportStandalone('warn', '知识库候选发送失败，稍后重试 错误=%s', error)
+      return false
+    }
+  }
+
+  /**
+   * [写入知识库] [只私下记住] [不要] (roadmap 4.10.6): decided by the host, never by a model. Same checks as
+   * exec approvals: owner chat (checked by the caller), the message that carries this candidate, pending and
+   * unexpired; the status change is conditional, so only the first tap acts. A failed write returns to pending.
+   */
+  private async handleKbCallback(callback: TelegramCallback, action: 'write' | 'private' | 'drop', id: number) {
+    const row = await this.kbCandidates.get(id)
+    if (!row || row.chatId !== callback.chatId || row.messageId !== callback.messageId) return callback.answer('找不到这条候选。')
+    const now = new Date()
+    if (action === 'drop') {
+      if (!await this.kbCandidates.discard(id, now)) return this.kbStale(callback, row, now)
+      await callback.answer('已删除。')
+      // The preview text goes too: [不要] leaves no record.
+      return this.closeKbPrompt(row, `知识库候选 #${row.id}：🗑 已删除，没有留下记录。`)
+    }
+    if (!await this.kbCandidates.claim(id, now)) return this.kbStale(callback, row, now)
+    try {
+      if (action === 'write') {
+        const file = await appendInterview(this.knowledgeConfig.dir, row.heading, row.text, now, this.config.storyDefaults.timezone)
+        await this.kbCandidates.finish(id, 'written', now, file)
+        await this.knowledge.refresh().catch(() => undefined)
+        await callback.answer('已写入。')
+        await this.closeKbPrompt(row, `${candidateText(row, false)}\n\n✅ 已写入 ${file}`)
+      } else {
+        const owner = (await this.participants(row.storyId, true)).find(participant => this.isOwnerParticipant(participant))
+        await this.upsertFact(row.storyId, {
+          scope: 'relationship', content: `${row.heading}：${row.text}`, importance: 0.6, confidence: 0.9,
+          participantId: owner?.id ?? '', sourceEntryIds: [],
+        }, 'private', now)
+        await this.kbCandidates.finish(id, 'private', now)
+        await callback.answer('已私下记住。')
+        await this.closeKbPrompt(row, `${candidateText(row, false)}\n\n🔒 已存为只有你能看到的记忆，没有写入知识库。`)
+      }
+    } catch (error) {
+      await this.kbCandidates.release(id)
+      this.reportStandalone('warn', '知识库候选处理失败 候选=%d 错误=%s', id, error instanceof Error ? error.message : String(error))
+      await callback.answer('保存失败，可以再点一次。')
+    }
+  }
+
+  private async kbStale(callback: TelegramCallback, row: KbCandidate, now: Date) {
+    if (row.status === 'pending' && new Date(row.expiresAt).getTime() <= now.getTime()) {
+      await this.expireKbCandidates()
+      return callback.answer('已过期。')
+    }
+    return callback.answer('已经处理过了。')
+  }
+
+  private async closeKbPrompt(row: KbCandidate, text: string) {
+    if (!row.chatId || !row.messageId) return
+    await this.ownerBot()?.closeInlinePrompt?.(row.chatId, row.messageId, text)
+      .catch(() => this.reportStandalone('warn', '知识库候选消息更新失败 候选=%d', row.id))
+  }
+
+  private async expireKbCandidates() {
+    for (const row of await this.kbCandidates.expireDue(new Date())) await this.closeKbPrompt(row, `知识库候选 #${row.id}：⌛ 已过期，已删除。`)
+  }
+
+  private async recoverKbCandidates() {
+    await this.kbCandidates.recover()
+    await this.expireKbCandidates()
+  }
+
   /** Recent approvals for /interlude.exec; output is shown only for one id. */
   async adminApprovals(limit = 10) { return this.approvals.recent(limit) }
   async adminApproval(id: number) { return this.approvals.get(id) }
@@ -2113,7 +2654,7 @@ export class InterludeService {
     return (count + 1) % 15 === 0
   }
 
-  private async tryDecide(story: InterludeStory, participant: InterludeParticipant | null, phase: NarrativeRequest['phase'], from: Date, now: Date, userMessage: string | undefined, dueIntents: NarrativeIntent[], supersededIntents: NarrativeIntent[] = [], groupContext?: GroupContext, images: NarrativeImage[] = []) {
+  private async tryDecide(story: InterludeStory, participant: InterludeParticipant | null, phase: NarrativeRequest['phase'], from: Date, now: Date, userMessage: string | undefined, dueIntents: NarrativeIntent[], supersededIntents: NarrativeIntent[] = [], groupContext?: GroupContext, images: NarrativeImage[] = [], cancelled?: () => boolean) {
     let immediateObservations: WebObservation[] = []
     let effectiveNow = now
     const startedAt = Date.now()
@@ -2121,11 +2662,13 @@ export class InterludeService {
       '模型调用开始 任务=主叙事 模型=%s 参与者=%s 时间段=%s→%s 到期计划=%d',
       this.mainModelLabel(), participant?.id || '全局', formatLogTime(from, story.setting.timezone), formatLogTime(now, story.setting.timezone), dueIntents.length)
     const tools = await this.turnTools(story, participant, phase, dueIntents, groupContext)
+    // One execution budget for every request of this turn, recovery included (roadmap 12.5).
+    const turn = { turnId: tools?.turnId ?? randomUUID(), cancelled }
     let sawVisitorRecords = false
     try {
       const visitorDigest = await this.visitorDigestFor(story, participant, phase, groupContext, now)
       const decideOnce = async (observations: WebObservation[], recovery: boolean) => {
-        const result = await this.decide(story, participant, phase, from, effectiveNow, userMessage, dueIntents, supersededIntents, groupContext, images, observations, recovery, tools, visitorDigest)
+        const result = await this.decide(story, participant, phase, from, effectiveNow, userMessage, dueIntents, supersededIntents, groupContext, images, observations, recovery, tools, visitorDigest, turn)
         sawVisitorRecords ||= result.sawVisitorRecords
         return result.decision
       }
@@ -2145,6 +2688,8 @@ export class InterludeService {
         decision = await decideOnce(immediateObservations, false)
       }
       if (requiresVisibleReplyRecovery(phase, groupContext, decision)) {
+        // Shares the turn's single output retry with an unusable answer that already went to another candidate.
+        if (!this.llm.consumeOutputRetry(turn.turnId)) throw new Error('Narrative provider omitted the required visible-reply structure and the turn has no retry left.')
         this.reportOperation('standard', 'warn', story, phase,
           '结构化可见回复缺失，已抛弃本次未落库剧本并重新写作')
         decision = await decideOnce(immediateObservations, true)
@@ -2163,6 +2708,7 @@ export class InterludeService {
       }
       const result = {
         decision,
+        error: undefined as unknown,
         succeeded: true,
         effectiveNow,
         immediateObservations,
@@ -2179,7 +2725,7 @@ export class InterludeService {
       return result
     } catch (error) {
       this.report('warn', story, phase, '模型调用失败 任务=主叙事 耗时=%dms 错误=%s', Date.now() - startedAt, error)
-      return { decision: {}, succeeded: false, effectiveNow, immediateObservations, toolCalls: tools?.calls ?? [], toolTurnId: tools?.turnId, sawVisitorRecords }
+      return { decision: {} as NarrativeDecision, succeeded: false, effectiveNow, immediateObservations, toolCalls: tools?.calls ?? [], toolTurnId: tools?.turnId, sawVisitorRecords, error: error as unknown }
     }
   }
 
@@ -2216,8 +2762,11 @@ export class InterludeService {
       raw, from, now, permitMessages, this.config.runtime, this.sharedStoryConfig,
       participant?.id ?? '', permittedParticipantIds, phase, this.memoryConfig, refreshContinuity,
     )
+    // Only the topic is kept, counted per distinct visitor (roadmap 4.10.6).
+    if (publicTurn && participant && phase === 'user-message' && raw?.knowledgeGap) this.gaps.record(raw.knowledgeGap.topic, participantKeyOf(participant), now)
     // Without a participant (groups) an intent would become global and surface unwrapped in owner turns.
-    if (publicTurn && !participant) decision.intents = []
+    // With one, every intent is filed under it: a visitor turn never creates global work (S16).
+    if (publicTurn) decision.intents = participant ? decision.intents.map(intent => ({ ...intent, participantId: participant.id })) : []
     const scriptAudience = sourceOverride || participant ? turnSource : sawVisitorRecords ? 'private' : decision.scriptAudience
     let scriptEntry: ScriptEntry | undefined
     if (decision.script) {
@@ -2263,7 +2812,7 @@ export class InterludeService {
       // An immediate intent is handled before the final narrator pass when
       // enabled. If it reaches this point (disabled mode, group turn, or a
       // second consecutive request), safely downgrade it to deferred work.
-      if (participant || phase !== 'user-message' || this.web.config.allowGroupTriggeredResearch) {
+      if (participant || !publicTurn && (phase !== 'user-message' || this.web.config.allowGroupTriggeredResearch)) {
         await this.web.planIntent(story.id, browserIntent, now, participant?.id ?? '')
       }
     }
@@ -2274,7 +2823,8 @@ export class InterludeService {
     let agencyAllowsSend = false
     let agencyRecheck: { candidate: ProactiveContactDraft; window: AgencyWindowState; reason: string; at: Date } | undefined
 
-    if (decision.script) {
+    // story.state (update count, Alter, lifeRhythm, Agency) belongs to the main timeline: visitor and group turns only read it (S16).
+    if (decision.script && !publicTurn) {
       const state = normalizeStoryState(story.state)
       const nextCount = Math.max(0, Math.floor(state.narrativeUpdateCount || 0)) + 1
       const nextState: StoryState = { ...state, narrativeUpdateCount: nextCount }
@@ -2632,9 +3182,10 @@ export class InterludeService {
       .slice(0, Math.max(1, this.memoryConfig.activeConsequencePromptLimit))
   }
 
-  private async expireActiveConsequences(storyId: string, now: Date) {
-    if (!this.memoryConfig.activeConsequencesEnabled) return
-    const rows = await this.dbGet('interlude_intent', { storyId, status: 'pending' }, {
+  /** onlyParticipantId: undefined retires every expired row, a string only that participant's, null none. */
+  private async expireActiveConsequences(storyId: string, now: Date, onlyParticipantId?: string | null) {
+    if (!this.memoryConfig.activeConsequencesEnabled || onlyParticipantId === null) return
+    const rows = await this.dbGet('interlude_intent', { storyId, status: 'pending', ...(onlyParticipantId ? { participantId: onlyParticipantId } : {}) }, {
       limit: 100, sort: { updatedAt: 'asc' },
     })
     const expired = rows.filter(intent => isActiveConsequence(intent) && (consequenceExpiresAt(intent.payload)?.getTime() ?? 0) <= now.getTime())
@@ -2797,7 +3348,7 @@ export class InterludeService {
     const participant = intent.participantId ? await this.getParticipant(intent.participantId) : undefined
     if (!content || !participant || participant.status !== 'active') {
       await this.dbSet('interlude_intent', { id: intent.id }, { status: 'cancelled', updatedAt: now })
-      if (intent.type === 'delivery-retry') await this.setEntryDelivery(intent.payload?.entryId, 'failed')
+      if (intent.type === 'delivery-retry') await this.setEntryDelivery(intent.payload?.entryId, 'failed', intent)
       return 'done'
     }
     const outcome: { failure?: SendFailure } = {}
@@ -2815,7 +3366,7 @@ export class InterludeService {
       return 'done'
     }
     if (intent.type === 'delivery-retry') {
-      await this.setEntryDelivery(intent.payload?.entryId, 'sent')
+      await this.setEntryDelivery(intent.payload?.entryId, 'sent', intent)
       this.reportOperation('standard', 'info', story, 'intent-due', '补发成功 参与者=%s 第%d次重试', participant.id, Number(intent.payload?.attempts ?? 0) + 1)
     } else {
       await this.appendEntry(story.id, {
@@ -2845,7 +3396,7 @@ export class InterludeService {
     }
     const final: DeliveryState = failure === 'unknown' ? 'unknown' : 'failed'
     await this.dbSet('interlude_intent', { id: intent.id }, { status: final === 'unknown' ? 'completed' : 'cancelled', updatedAt: now })
-    if (intent.type === 'delivery-retry') await this.setEntryDelivery(intent.payload?.entryId, final)
+    if (intent.type === 'delivery-retry') await this.setEntryDelivery(intent.payload?.entryId, final, intent)
     else {
       await this.appendEntry(story.id, {
         kind: 'character-message', actor: 'character', content: clip(intent.payload?.content, this.config.runtime.maxMessageCharacters),
@@ -2867,13 +3418,13 @@ export class InterludeService {
       const now = new Date()
       const participant = await this.getParticipant(message.participantId)
       if (failure !== 'retryable' || !participant) {
-        await this.setEntryDelivery(entryId, failure === 'unknown' ? 'unknown' : 'failed')
+        await this.setEntryDelivery(entryId, failure === 'unknown' ? 'unknown' : 'failed', { storyId: story.id, participantId: message.participantId })
         if (failure !== 'unknown' && participant) await this.failSplitChain(story, participant, now)
         this.report('warn', story, 'intent-due', failure === 'unknown' ? '消息送达结果未知，不重发 参与者=%s' : '消息未送达 参与者=%s', message.participantId)
         return
       }
       const notBefore = new Date(now.getTime() + Time.minute)
-      await this.setEntryDelivery(entryId, 'pending')
+      await this.setEntryDelivery(entryId, 'pending', { storyId: story.id, participantId: message.participantId })
       await this.appendIntent(story.id, {
         type: 'delivery-retry', summary: 'An already-written message is waiting to be resent.', notBefore: notBefore.toISOString(),
         payload: {
@@ -2887,9 +3438,10 @@ export class InterludeService {
     })
   }
 
-  private async setEntryDelivery(entryId: unknown, delivery: DeliveryState) {
+  /** Scoped to the intent's story and participant, so a stray entryId can never touch another conversation's entry. */
+  private async setEntryDelivery(entryId: unknown, delivery: DeliveryState, scope: { storyId: string; participantId: string }) {
     if (!Number.isSafeInteger(entryId)) return
-    await this.dbSet('interlude_script_entry', { id: entryId }, { delivery })
+    await this.dbSet('interlude_script_entry', { id: entryId, storyId: scope.storyId, participantId: scope.participantId }, { delivery })
   }
 
   /** Keeps bubble order: later <sep/> segments wait until after the resend. */
@@ -3092,7 +3644,7 @@ export class InterludeService {
       }
       await this.scheduleNextSplitWake(storyId)
       // The user is reachable again and the next turn sees the old text as undelivered; do not resend it later.
-      for (const intent of matching) if (intent.type === 'delivery-retry') await this.setEntryDelivery(intent.payload?.entryId, 'failed')
+      for (const intent of matching) if (intent.type === 'delivery-retry') await this.setEntryDelivery(intent.payload?.entryId, 'failed', intent)
       if (matching.every(intent => intent.type === 'delivery-retry')) {
         completed = true
         return matching
@@ -3270,8 +3822,8 @@ export class InterludeService {
     const runtime = this.config.runtime
     return {
       enabled: runtime.autoAdvanceEnabled ?? true,
-      intervalMinutes: Math.max(1, runtime.autoAdvanceIntervalMinutes ?? 40),
-      jitterMinutes: Math.max(0, runtime.autoAdvanceJitterMinutes ?? 5),
+      intervalMinutes: Math.max(1, runtime.autoAdvanceIntervalMinutes ?? 90),
+      jitterMinutes: Math.max(0, runtime.autoAdvanceJitterMinutes ?? 10),
       followUpMinutes: normalizeFollowUpMinutes(runtime.conversationFollowUpMinutes),
       followUpJitterMinutes: Math.max(0, Math.min(10, runtime.conversationFollowUpJitterMinutes ?? 1)),
       restWindows: runtime.restWindows ?? [{
@@ -3474,43 +4026,52 @@ export class InterludeService {
     return (await this.dbGet('interlude_participant', { id }))[0]
   }
 
+  /**
+   * Field update on the stored row, re-read first: callers often hold a participant object from the start of
+   * the turn, and writing that whole object back used to drop fields another step had just set.
+   */
+  private async patchParticipantState(id: string, patch: (current: ParticipantState) => Partial<ParticipantState>, now: Date) {
+    // Read, merge and write as one step of the global write queue: parallel visitor turns (roadmap 5.7.3)
+    // and the background may patch the same row, and no other write can land between the read and the set.
+    return this.dbWrite(async () => {
+      const row = (await this.ctx.database.get('interlude_participant' as never, { id } as never) as any[])[0]
+      if (!row) return undefined
+      const participant = normalizeDatabaseRow('interlude_participant', row) as InterludeParticipant
+      const current = normalizeParticipantState(participant.state)
+      const state = mergeParticipantState(current, patch(current))
+      await this.ctx.database.set('interlude_participant' as never, { id } as never, { state, updatedAt: now } as never)
+      return { ...participant, state, updatedAt: now } as InterludeParticipant
+    })
+  }
+
   private async recordIncomingMessage(participant: InterludeParticipant, now: Date) {
-    const current = normalizeParticipantState(participant.state)
-    const state: ParticipantState = {
-      ...current,
+    return await this.patchParticipantState(participant.id, current => ({
       unreadMessageCount: current.unreadMessageCount + 1,
       pendingReplyCount: current.pendingReplyCount + 1,
       lastUserMessageAt: now.toISOString(),
-    }
-    await this.dbSet('interlude_participant', { id: participant.id }, { state, updatedAt: now })
-    return { ...participant, state, updatedAt: now }
+    }), now) ?? participant
   }
 
   private async markParticipantSeen(participant: InterludeParticipant, now: Date) {
-    const current = normalizeParticipantState(participant.state)
-    const state: ParticipantState = { ...current, unreadMessageCount: 0 }
-    await this.dbSet('interlude_participant', { id: participant.id }, { state, updatedAt: now })
-    return { ...participant, state, updatedAt: now }
+    return await this.patchParticipantState(participant.id, () => ({ unreadMessageCount: 0 }), now) ?? participant
   }
 
   private async recordCharacterMessage(participant: InterludeParticipant, now: Date) {
-    const current = normalizeParticipantState(participant.state)
-    const state: ParticipantState = {
-      ...current, unreadMessageCount: 0, pendingReplyCount: 0,
-      lastCharacterMessageAt: now.toISOString(),
-    }
-    await this.dbSet('interlude_participant', { id: participant.id }, { state, updatedAt: now })
-    return { ...participant, state, updatedAt: now }
+    return await this.patchParticipantState(participant.id, () => ({
+      unreadMessageCount: 0, pendingReplyCount: 0, lastCharacterMessageAt: now.toISOString(),
+    }), now) ?? participant
   }
 
   private async updateParticipantState(participant: InterludeParticipant, patch: Partial<ParticipantState>, now: Date) {
-    const state = mergeParticipantState(normalizeParticipantState(participant.state), patch)
-    await this.dbSet('interlude_participant', { id: participant.id }, { state, updatedAt: now })
-    return { ...participant, state, updatedAt: now }
+    return await this.patchParticipantState(participant.id, () => patch, now) ?? participant
   }
 
   private get toolsConfig(): ToolsConfig {
     return this.config.tools ?? DEFAULT_CONFIG.tools!
+  }
+
+  private get knowledgeConfig() {
+    return this.config.knowledge ?? DEFAULT_KNOWLEDGE_CONFIG
   }
 
   private get memoryConfig(): MemoryConfig {
@@ -3667,7 +4228,12 @@ export class InterludeService {
     }
     expired += await this.dbWrite(async () => (await this.ctx.database.remove('interlude_web_message', { createdAt: { $lte: cutoff } })).removed)
     // A visitor idle past the TTL loses its id/key; its records above are already gone.
-    await this.dbWrite(() => this.ctx.database.remove('interlude_web_visitor', { lastSeenAt: { $lte: cutoff } }))
+    const idle = await this.dbGet('interlude_web_visitor', { lastSeenAt: { $lte: cutoff } }) as Array<{ id: string }>
+    if (idle.length) await this.dbWrite(() => this.ctx.database.remove('interlude_web_visitor', { id: { $in: idle.map(row => row.id) } }))
+    for (const { id } of idle) {
+      this.webTransport?.revoke(id)
+      this.revokeWebVisitor(id)
+    }
     // The journal copy expires too (roadmap 4.12): rebuild each touched visitor file from what the database still holds.
     // Not awaited, so file IO stays outside the story lock; rebuild deletes a file left with no lines.
     if (this.journal.enabled && journalKeys.size) {
@@ -3690,7 +4256,8 @@ export class InterludeService {
     const scene = await this.activeScene(story.id)
     if (!scene) return overlayCompacted
     // lastEntryId 将场景摘要变成增量检查点：已经压缩过的原文不再重复传给模型。
-    const entryFilter: any = { storyId: story.id, occurredAt: { $gte: scene.startedAt } }
+    // Visitor and group rows never feed the main scene summary or its threshold (roadmap 5.7.2, S16).
+    const entryFilter: any = { storyId: story.id, occurredAt: { $gte: scene.startedAt }, audience: { $notStartsWith: 'visitor:' } }
     if (scene.lastEntryId != null) entryFilter.id = { $gt: scene.lastEntryId }
     const entries = await this.store.rows(OWNER_VIEWER, 'interlude_script_entry', entryFilter, {
       limit: Math.max(this.memoryConfig.compactionEntryLimit * 2, this.memoryConfig.compactionEntryLimit),
@@ -3711,9 +4278,8 @@ export class InterludeService {
         ? { ...entry, participantId: '', content: '[participant-specific conversation omitted by privacy setting]' }
         : entry))
       .filter(entry => !!entry.content.trim())
-    const visibleCompactionFacts = this.sharedStoryConfig.shareParticipantDetails
-      ? await this.facts(story.id, this.memoryConfig.maxFactsPerStory)
-      : (await this.facts(story.id, this.memoryConfig.maxFactsPerStory)).filter(fact => !fact.participantId)
+    const mainFacts = (await this.facts(story.id, this.memoryConfig.maxFactsPerStory)).filter(fact => !String(fact.audience).startsWith('visitor:'))
+    const visibleCompactionFacts = this.sharedStoryConfig.shareParticipantDetails ? mainFacts : mainFacts.filter(fact => !fact.participantId)
     let decision: CompactionDecision = {}
     const startedAt = Date.now()
     this.reportOperation('standard', 'info', story, 'advance', '记忆整理开始 条目=%d 字符=%d 强制=%s', sceneEntries.length, chars, force)
@@ -3796,6 +4362,51 @@ export class InterludeService {
    * by context/public.ts. Visitor records never enter it, so one visitor's
    * words cannot reach another through a summary (S4, S5).
    */
+  /** The public status line visitor turns read (roadmap 7); kept in runtime_meta, not a memory table. */
+  publicStatus(storyId: string): PublicStatus | undefined {
+    try {
+      const value = JSON.parse(this.ctx.database.getMeta(`public.status:${storyId}`) ?? 'null')
+      return typeof value?.text === 'string' && value.text ? { text: value.text, at: String(value.at ?? '') } : undefined
+    } catch { return undefined }
+  }
+
+  /**
+   * After a background advance, rewrite the status line from public material only, as its own call (public-aux,
+   * data level public). Skipped when no public entry is newer than the last one used, so a private-only day costs
+   * nothing. Not awaited and outside the story lock: it reads public rows and writes one meta key.
+   */
+  private schedulePublicStatus(storyId: string) {
+    if (this.refreshingPublicStatus.has(storyId)) return
+    this.refreshingPublicStatus.add(storyId)
+    void this.refreshPublicStatus(storyId)
+      .catch(error => this.reportStandalone('warn', '公开状态更新失败 错误=%s', error))
+      .finally(() => this.refreshingPublicStatus.delete(storyId))
+  }
+  private refreshingPublicStatus = new Set<string>()
+  private publicStatusGeneration = new Map<string, number>()
+
+  private async refreshPublicStatus(storyId: string, force = false) {
+    const story = await this.getStory(storyId)
+    const seen = this.turnGeneration(storyId)
+    const statusSeen = this.publicStatusGeneration.get(storyId) ?? 0
+    const entries = (await this.store.recentEntries(PUBLIC_VIEWER, storyId, 12)).filter(entry => entry.kind !== 'redacted')
+    const sourceKey = `public.status.source:${storyId}`
+    const newest = entries.at(-1)?.id ?? 0
+    if (!newest || !force && Number(this.ctx.database.getMeta(sourceKey) ?? 0) >= newest) return false
+    const previous = this.publicStatus(storyId)?.text ?? ''
+    const decision = await this.compactor.publicStatus(publicStatusRequest({
+      story, nowLocal: storyLocalTimeContext(new Date(), story.setting.timezone).local,
+      scene: await this.store.activeScene(PUBLIC_VIEWER, storyId), entries, previous,
+    }))
+    const text = clip(typeof decision.status === 'string' ? decision.status.replace(/\s+/g, ' ').trim() : '', 120)
+    // A story cleared meanwhile must not get the old line back.
+    if (!text || !this.generationCurrent(storyId, '', seen) || (this.publicStatusGeneration.get(storyId) ?? 0) !== statusSeen) return false
+    this.ctx.database.setMeta(`public.status:${storyId}`, JSON.stringify({ text, at: new Date().toISOString() }))
+    this.ctx.database.setMeta(sourceKey, String(newest))
+    this.reportOperation('standard', 'info', story, 'advance', '公开状态已更新：%s', text)
+    return true
+  }
+
   private async compactPublicLayer(story: InterludeStory, now: Date, force: boolean) {
     const config = this.memoryConfig
     if (!config.publicDigestEnabled) return false
@@ -3860,6 +4471,11 @@ export class InterludeService {
    */
   private async invalidatePublicLayer(storyId: string) {
     const now = new Date()
+    // The status line may quote the withdrawn record too; the generation bump stops a refresh already in flight
+    // from writing it back, and the cleared source cursor lets the next advance write a fresh one.
+    this.publicStatusGeneration.set(storyId, (this.publicStatusGeneration.get(storyId) ?? 0) + 1)
+    this.ctx.database.deleteMetaPrefix(`public.status:${storyId}`)
+    this.ctx.database.deleteMetaPrefix(`public.status.source:${storyId}`)
     await this.dbSet('interlude_scene', { storyId, audience: 'public', status: 'active' }, { status: 'closed', hook: '', summary: '', endedAt: now, updatedAt: now })
     await this.dbSet('interlude_arc', { storyId, audience: 'public', status: 'active' }, { status: 'closed', summary: '', continuity: null, mood: null, updatedAt: now })
   }
@@ -3931,14 +4547,11 @@ export class InterludeService {
 
     const participantIds = Array.from(new Set(snapshots.filter(snapshot => snapshot.target === 'relationship' && !!snapshot.participantId).map(snapshot => snapshot.participantId)))
     for (const participantId of participantIds) {
-      const participant = await this.getParticipant(participantId)
-      if (!participant) continue
-      const state = normalizeParticipantState(participant.state)
-      state.relationshipOverlay = undefined
+      let relationshipOverlay: string | undefined
       for (const patch of applied.filter(item => item.target === 'relationship' && item.participantId === participantId)) {
-        state.relationshipOverlay = mergeNote(state.relationshipOverlay, patch.proposedValue)
+        relationshipOverlay = mergeNote(relationshipOverlay, patch.proposedValue)
       }
-      await this.dbSet('interlude_participant', { id: participant.id }, { state, updatedAt: now })
+      await this.patchParticipantState(participantId, () => ({ relationshipOverlay }), now)
     }
   }
 
@@ -4016,8 +4629,13 @@ export class InterludeService {
       })
       return
     }
-    if (existing.length >= this.memoryConfig.maxFactsPerStory) {
-      const oldest = existing.sort((a, b) => (a.importance * a.confidence) - (b.importance * b.confidence))[0]
+    // Capacity is counted per pool (roadmap 5.7.2, S16): each visitor audience is its own pool, and everything
+    // else (private, public) shares one. A write can only evict from its own pool, so a visitor never pushes
+    // out the owner's or another visitor's facts, and the owner's writes never evict visitor facts.
+    const pool = audience.startsWith('visitor:') ? audience : ''
+    const pooled = existing.filter(fact => (String(fact.audience).startsWith('visitor:') ? fact.audience : '') === pool)
+    if (pooled.length >= this.memoryConfig.maxFactsPerStory) {
+      const oldest = pooled.sort((a, b) => (a.importance * a.confidence) - (b.importance * b.confidence))[0]
       if (oldest) await this.dbSet('interlude_fact', { id: oldest.id }, { status: 'superseded', updatedAt: now })
     }
     await this.dbCreate('interlude_fact', {
@@ -4097,13 +4715,7 @@ export class InterludeService {
     } else if (draft.target === 'perspective') {
       overlay.perspective = mergeNote(overlay.perspective, clip(draft.proposedValue, 1_000))
     } else if (draft.target === 'relationship' && participantId) {
-      const participant = await this.getParticipant(participantId)
-      if (participant) {
-        const state = normalizeParticipantState(participant.state)
-        await this.dbSet('interlude_participant', { id: participant.id }, {
-          state: { ...state, relationshipOverlay: mergeNote(state.relationshipOverlay, draft.proposedValue) }, updatedAt: now,
-        })
-      }
+      await this.patchParticipantState(participantId, current => ({ relationshipOverlay: mergeNote(current.relationshipOverlay, draft.proposedValue) }), now)
     } else if (draft.target === 'relationship') overlay.relationship = mergeNote(overlay.relationship, draft.proposedValue)
     else overlay.world = mergeNote(overlay.world, draft.proposedValue)
     if (draft.target !== 'relationship' || !participantId) {
@@ -4130,6 +4742,7 @@ export class InterludeService {
       if (level === 'error' || level === 'warn') this.blindModeHealthIssue = true
       return
     }
+    if (level === 'error' || level === 'warn') this.recentErrors.push(level, renderLogMessage(message, args))
     const rank = { silent: 0, error: 1, warn: 2, info: 3, debug: 4 }
     const logging = this.config.logging ?? { level: 'info' as const, format: 'layered' as const, colors: true, colorTheme: 'dark' as const, kaomoji: true, logScriptPreview: false, previewLength: 500 }
     if (rank[logging.level] < rank[level]) return
@@ -4160,6 +4773,7 @@ export class InterludeService {
       if (level === 'error' || level === 'warn') this.blindModeHealthIssue = true
       return
     }
+    if (level === 'error' || level === 'warn') this.recentErrors.push(level, renderLogMessage(message, args))
     const rank = { silent: 0, error: 1, warn: 2, info: 3, debug: 4 }
     const logging = this.config.logging ?? { level: 'info' as const, format: 'layered' as const, colors: true, colorTheme: 'dark' as const, kaomoji: true }
     if (rank[logging.level] < rank[level]) return
@@ -4447,4 +5061,18 @@ function approvalText(row: ExecApproval, withDeadline = true) {
     `理由：${row.reason || '（未说明）'}`,
     ...(withDeadline && row.expiresAt ? [`有效期至 ${row.expiresAt.toLocaleTimeString('zh-CN', { hour12: false })}，过期自动作废。`] : []),
   ].join('\n')
+}
+
+function parseJsonRecord(value: string | undefined): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(value || '{}') as unknown
+    return isRecord(parsed) ? parsed : {}
+  } catch { return {} }
+}
+
+function parseJsonArray(value: string | undefined): string[] {
+  try {
+    const parsed = JSON.parse(value || '[]') as unknown
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []
+  } catch { return [] }
 }

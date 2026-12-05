@@ -18,7 +18,10 @@ export interface CallTag {
   category: CallCategory
   dataLevel: DataLevel
   task: CallTask
+  /** One execution budget per turn id (roadmap 12.5): deadline, request count, one output retry. */
   turnId?: string
+  /** The turn was superseded or invalidated: no further request is sent. */
+  cancelled?: () => boolean
 }
 
 export interface CacheControl { type: 'ephemeral'; ttl: '1h' | '5m' }
@@ -111,11 +114,24 @@ export interface Routing {
   legacy?: Record<Exclude<CallTask, 'probe'>, string>
   /** Whether Telegram downloads images for the narrator. */
   vision: boolean
-  turn?: { deadlineSeconds: Partial<Record<CallCategory, number>>; maxRequests: number }
+  /** attemptSeconds caps one request while another candidate is still left to try. */
+  turn?: { deadlineSeconds: Partial<Record<CallCategory, number>>; maxRequests: number; attemptSeconds: number }
 }
 
 /** A failed model HTTP request; message never includes the response body or headers (S19). */
 export class LlmError extends Error {
-  constructor(message: string, readonly kind: LlmErrorKind, readonly status?: number) { super(message) }
+  constructor(message: string, readonly kind: LlmErrorKind, readonly status?: number,
+    /** From Retry-After or Gemini RetryInfo, when the answer gave one. */
+    readonly retryAfterMs?: number,
+    /** What a 429 ran into, read from structured error details: a daily quota, a spending cap, or unknown (per-minute). */
+    readonly limitScope?: 'daily' | 'spend',
+    /** For 'unavailable': the earliest time some candidate frees up. */
+    readonly retryAt?: number) { super(message) }
 }
 export type LlmErrorKind = 'network' | 'rate-limit' | 'auth' | 'bad-request' | 'server' | 'http' | 'truncated' | 'refusal' | 'unsupported'
+  /** The answer was not usable JSON or failed the task check (roadmap 12.5, second layer). */
+  | 'invalid-output'
+  /** No candidate may take the request now (cooldown, quota, budget, S18). */
+  | 'unavailable'
+  /** The turn ran out of time or requests, or was invalidated. */
+  | 'turn-budget'

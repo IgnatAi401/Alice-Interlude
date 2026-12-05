@@ -5,7 +5,7 @@ import type { WebConfig } from '../config'
 import type { Storage } from '../database'
 import type { AdapterInboundEvent } from '../router/events'
 import { TokenBucket, checkLimits } from '../router/limits'
-import { QUOTA_REPLY } from '../router/quota'
+import { BUSY_REPLY, QUOTA_REPLY, UNAVAILABLE_REPLY } from '../router/quota'
 import { screenName } from './name-filter'
 import { calendarDayKey } from '../time'
 import type { VisitorNameReviewDecision } from '../types'
@@ -35,13 +35,18 @@ export interface WebTransport {
 /** What /web needs: the transport plus opening and closing the port at runtime. */
 export interface WebEndpoint extends WebTransport {
   readonly running: boolean
+  /** Close the streams of an identity that no longer works (roadmap 5.7.5, S14). */
+  revoke(visitorId: string): void
   start(): Promise<void>
   stop(): Promise<void>
 }
 
 export interface WebServerDeps {
-  /** Routes and hands the event to the core; false when Alice cannot take it now, 'limited' when today's turn quota is used up. */
-  receive(event: AdapterInboundEvent): Promise<boolean | 'limited'>
+  /**
+   * Routes and hands the event to the core; false when Alice cannot take it now, 'limited' when today's turn quota is
+   * used up, { unavailable } (seconds) when no model may take the turn now.
+   */
+  receive(event: AdapterInboundEvent): Promise<boolean | 'limited' | 'busy' | { unavailable: number }>
   /** Seconds until the daily quota resets, sent as Retry-After. */
   quotaResetSeconds(): number
   /** Model review of a visitor name; throws when the review cannot run. */
@@ -52,6 +57,8 @@ export interface WebServerDeps {
   visitorTtlDays: number
   /** A successful rename, for the owner's journal. */
   renamed?(visitorId: string, name: string): void
+  /** An identity this adapter revoked (idle g_ code, unused cleanup), so the core drops a turn still running for it. */
+  revoked?(visitorId: string): void
 }
 
 interface ChatMessage { id: string; role: 'visitor' | 'alice'; text: string; at: string }
@@ -158,6 +165,12 @@ export class WebServer implements WebEndpoint {
 
   /** WebTransport: the transcript row is written first, so an offline visitor still gets it from /api/history. */
   async send(visitorId: string, text: string) {
+    // Re-checked at the last moment: a revoked identity gets neither a transcript row nor a push (roadmap 5.7.5).
+    const [visitor] = await this.storage.get(VISITORS, { id: visitorId }, { limit: 1 })
+    if (!visitor) {
+      this.revoke(visitorId)
+      throw new Error('Visitor identity was revoked.')
+    }
     const row = await this.storage.create(TABLE, { visitorId, role: 'alice', text, createdAt: new Date() }) as WebMessageRow
     this.push(visitorId, 'message', toChatMessage(row))
     this.setTyping(visitorId, false)
@@ -322,7 +335,7 @@ export class WebServer implements WebEndpoint {
     if (row?.guest) {
       if (now.getTime() - new Date(row.lastSeenAt).getTime() > this.config.guestIdleMinutes * 60_000) {
         // The code stops working; its chat and memories stay (see visitorTtlDays).
-        await this.storage.remove(VISITORS, { id: visitorId })
+        await this.removeVisitors({ id: visitorId })
         throw new HttpError(401, 'Guest code expired')
       }
     } else {
@@ -337,8 +350,8 @@ export class WebServer implements WebEndpoint {
   /** Hourly: idle guest codes expire, and identities that never chatted are dropped once idle for a day. */
   private async pruneVisitors() {
     const now = Date.now()
-    await this.storage.remove(VISITORS, { guest: true, lastSeenAt: { $lte: new Date(now - this.config.guestIdleMinutes * 60_000) } })
-    await this.storage.remove(VISITORS, { chatted: null, lastSeenAt: { $lte: new Date(now - UNUSED_VISITOR_MS) } })
+    await this.removeVisitors({ guest: true, lastSeenAt: { $lte: new Date(now - this.config.guestIdleMinutes * 60_000) } })
+    await this.removeVisitors({ chatted: null, lastSeenAt: { $lte: new Date(now - UNUSED_VISITOR_MS) } })
   }
 
   private async history(res: ServerResponse, visitor: VisitorRow) {
@@ -365,7 +378,7 @@ export class WebServer implements WebEndpoint {
     const accepted = await this.deps.receive({
       channel: 'web', sourceId: visitorId, participantKey: `web:${visitorId}`,
       senderId: visitorId, senderName: visitorName(visitor), messageId: String(row.id),
-      text, receivedAt: now, reply: { send: content => this.send(visitorId, content) },
+      text, receivedAt: now, reply: { send: content => this.send(visitorId, content), typing: active => this.setTyping(visitorId, active) },
     }).catch(error => {
       console.warn('网站消息交给核心失败。', error instanceof Error ? error.message : '')
       return false
@@ -373,6 +386,12 @@ export class WebServer implements WebEndpoint {
     if (accepted !== true) await this.storage.remove(TABLE, { id: row.id })
     if (accepted === 'limited') {
       throw new HttpError(429, 'Daily limit reached', { 'Retry-After': String(this.deps.quotaResetSeconds()) }, { code: 'daily_limit', reply: QUOTA_REPLY })
+    }
+    if (accepted === 'busy') {
+      throw new HttpError(429, 'Too many conversations right now', { 'Retry-After': '30' }, { code: 'busy', reply: BUSY_REPLY })
+    }
+    if (typeof accepted === 'object') {
+      throw new HttpError(429, 'No model available right now', { 'Retry-After': String(accepted.unavailable) }, { code: 'model_unavailable', reply: UNAVAILABLE_REPLY })
     }
     if (!accepted) throw new HttpError(503, 'Alice is not available right now')
     if (!visitor.chatted) await this.storage.set(VISITORS, { id: visitorId }, { chatted: true })
@@ -395,6 +414,28 @@ export class WebServer implements WebEndpoint {
     }
     this.streams.add(stream)
     req.on('close', () => this.streams.delete(stream))
+  }
+
+  revoke(visitorId: string) {
+    for (const stream of [...this.streams]) {
+      if (stream.visitorId !== visitorId) continue
+      stream.res.end()
+      this.streams.delete(stream)
+    }
+    const timer = this.typingTimers.get(visitorId)
+    if (timer) clearTimeout(timer)
+    this.typingTimers.delete(visitorId)
+  }
+
+  /** Remove identities and close what they still hold open. */
+  private async removeVisitors(query: Record<string, unknown>) {
+    const rows = await this.storage.get(VISITORS, query) as VisitorRow[]
+    if (!rows.length) return
+    await this.storage.remove(VISITORS, { id: { $in: rows.map(row => row.id) } })
+    for (const row of rows) {
+      this.revoke(row.id)
+      this.deps.revoked?.(row.id)
+    }
   }
 
   private push(visitorId: string, event: string, data: unknown) {
@@ -532,7 +573,7 @@ function alicePage(deps: WebServerDeps, config: WebConfig, startedAt: Date) {
   return pageShell(`${deps.characterName} · 接口`, `<h1>${name}</h1><p class="muted">这里是 ${name} 的接口入口，不是聊天页面。</p>
 <p><span class="dot"></span>在线 <span class="muted">· 自 ${escapeHtml(startedAt.toISOString().slice(0, 16).replace('T', ' '))} UTC 起运行</span></p>
 ${site ? `<p>想和她说话，请前往 <a href="${site}">${site.replace(/^https?:\/\//, '')}</a>。</p>` : ''}
-<section><h2>告知</h2><p>${retention || '对话会被保存，站长（主人）可以查看。'}</p></section>`)
+<section><h2>告知</h2><p>${retention || '对话会被保存，站长（主人）可以查看。'}对话会交给第三方 AI 模型服务处理。</p></section>`)
 }
 
 function rootPage(basePath: string) {

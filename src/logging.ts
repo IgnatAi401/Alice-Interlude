@@ -92,8 +92,16 @@ const COLOR_PALETTES: Record<InterludeLogColorTheme, {
   },
 }
 
+/**
+ * A full g_ code is a login credential (guest visitors have no password), and participant ids embed it.
+ * Every rendered log line keeps only the first 6 characters, which the site already shows as the guest's name.
+ */
+export function maskCredentials(text: string) {
+  return text.replace(/g_([A-Za-z0-9_-]{6})[A-Za-z0-9_-]{16}(?![A-Za-z0-9_-])/g, 'g_$1…')
+}
+
 export function renderLogMessage(message: string, args: unknown[] = []) {
-  return formatText(message, ...args.map(value => value instanceof Error ? value.message : value))
+  return maskCredentials(formatText(message, ...args.map(value => value instanceof Error ? value.message : value)))
 }
 
 export function detectLogAction(message: string, level: InterludeLogLevel): InterludeLogAction {

@@ -44,8 +44,8 @@ runtime:
   # typingJitterRatio: 0.3          # 打字时间随机浮动 ±30%，0 为固定
   # userMessageDebounceSeconds: 2   # 等待连续消息的秒数
   # autoAdvanceEnabled: true        # 后台生活推进
-  # autoAdvanceIntervalMinutes: 40
-  # autoAdvanceJitterMinutes: 5
+  # autoAdvanceIntervalMinutes: 90
+  # autoAdvanceJitterMinutes: 10
   # conversationFollowUpMinutes: [10, 20]   # 对话结束后的短期生活补写
   # conversationFollowUpJitterMinutes: 1
   # restWindows:
@@ -117,7 +117,12 @@ telegram:
 #     stylePrompt: Concise, factual, chronological, and concrete.
 
 # ---- 多模型路由（试用，见 docs/guide/CONFIGURATION.md；不写则沿用 LLM_* 单模型）----
-# 目前每类调用只用第一个满足数据级别与能力的候选，失败不切换；when、budget、dailyRequests、turn 暂只校验。
+# 每类调用按顺序试满足数据级别、能力、冷却、免费额度和预算的候选，失败（网络、超时、429、5xx、key/参数被拒）就换下一个，
+# 输出不是合法 JSON 时每回合换一次；turn.attemptSeconds（默认 25）是还有后备时单次最多等几秒，turn.deadlineSeconds 是
+# 整个回合的上限（访客 60、主人 90 秒），turn.maxRequests（默认 6）是一个回合最多发几次请求。
+# dailyRequests：免费额度每天的请求数（按 quotaTimezone 的日期，失败也算）。budget：monthlyUsd 是本月硬上限（0 = 停用），
+# reserveUsd 留给 /route probe，dailyUsd 是每天上限；pace: true 时按天平摊，when: surplus 只在平摊线以内使用，
+# when: ample 还要再留 ampleMarginUsd。
 # llm:
 #   providers:
 #     deepseek:    { protocol: anthropic, baseUrl: https://api.deepseek.com/anthropic, keyEnv: DEEPSEEK_API_KEY, dataPolicy: private,
@@ -179,7 +184,7 @@ telegram:
 #   overlayMonthlyWindowDays: 10
 #   overlayWeeklySummaryCharacters: 1600
 #   overlayMonthlySummaryCharacters: 2400
-#   publicOwnerProfile: ""          # 非主人聊天里可以知道的主人信息
+#   publicOwnerProfile: ""          # 旧配置：知识库没有 about.md 时的兜底，以后删除
 #   publicDigestEnabled: false      # 为非主人聊天另外生成公开版摘要
 #   publicDigestEntryThreshold: 20
 #   consolidateEnabled: false       # 每晚整理记忆
@@ -270,11 +275,27 @@ telegram:
 #   maxStreamsPerVisitor: 3
 #   guestIdleMinutes: 60
 #   renamesPerMonth: 3              # 0 为禁止改名
+#   maxConcurrentTurns: 3           # 非主人回合（网站、其他私聊、群聊）同时最多几个；主人不排这个队
+#   maxQueuedTurns: 20              # 等待中的最多几个，再多就回“稍等”（网站 429 busy）
 
 # ---- 人可读档案 journal：访客对话与剧情概要的 Markdown 文件，只存在本机 ----
 # journal:
 #   enabled: true
 #   dir: data/journal
+
+# ---- 主人知识库：可以对任何访客说的关于你和这个站点的事 ----
+# knowledge:
+#   dir: ~/AliceWorkspace/profile   # about.md 每轮注入；其他 .md 按 ## 切块检索
+#   topK: 4                         # 每轮最多检索几块
+#   maxChars: 3000                  # 每轮注入总字数上限（含 about.md）
+#   feeds:                          # 每天把公开来源导入 feeds/<来源>.md；默认全部关闭
+#     github: { enabled: false, user: '' }           # GitHub 用户名，取公开动态
+#     rss: { enabled: false, url: '', title: '' }    # 博客 RSS/Atom，只接受 https://
+#     bangumi: { enabled: false, user: '' }          # Bangumi 用户名，取公开收藏
+#     steam: { enabled: false, steamId: '', keyEnv: STEAM_API_KEY }  # 17 位 SteamID，key 放 .env
+#   interview:
+#     maxPerDay: 1                  # 每天最多问几个采访问题，0 关闭
+#     candidateTtlHours: 24         # 等你回答、候选按钮的有效时间
 
 # ---- 日志 ----
 # logging:

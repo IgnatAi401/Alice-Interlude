@@ -1,12 +1,12 @@
-import { emptyStoryState, type EmotionalOffset, type InterludeArc, type InterludeParticipant, type InterludeScene, type InterludeStory, type NarrativeFact, type NarrativeRequest, type PublicDigestRequest, type ScriptEntry, type StorySettingOverlay } from '../types'
+import { emptyStoryState, type EmotionalOffset, type InterludeArc, type InterludeParticipant, type InterludeScene, type InterludeStory, type NarrativeFact, type NarrativeRequest, type PublicDigestRequest, type PublicStatus, type PublicStatusRequest, type ScriptEntry, type StorySettingOverlay } from '../types'
 
 export interface PublicContextOptions {
   /** Explicit profile for this chat from telegram.userAccounts; storyDefaults describe the owner and are never used here. */
   accountProfile?: { profile?: string; relationship?: string }
-  /** memory.publicOwnerProfile: what may be said about the owner to strangers. */
-  publicOwnerProfile: string
   /** Code-merged overlay from public patches (memory-helpers publicSettingOverlay). */
   publicOverlay: StorySettingOverlay
+  /** Written by a public-only call after background advance; never derived from private state. */
+  publicStatus?: PublicStatus
 }
 
 /**
@@ -64,7 +64,11 @@ export function publicNarrativeRequest(draft: NarrativeRequest, options: PublicC
     agencyWindow: null,
     automaticDeliverySummaries: [],
     followUpCommitments: ownOnly(draft.followUpCommitments ?? []),
-    publicOwnerProfile: options.publicOwnerProfile.trim(),
+    // Knowledge base content is public by construction (S15); it is the only source about the owner here.
+    ownerProfile: draft.ownerProfile,
+    publicStatus: options.publicStatus,
+    // Only a topic comes back (roadmap 4.10.6); groups have no participant to count it under.
+    askKnowledgeGap: !!own && draft.phase === 'user-message',
   }
 }
 
@@ -106,6 +110,28 @@ export function publicDigestRequest(sources: PublicDigestSources): PublicDigestR
     facts: sources.facts.filter(isPublic).map(fact => ({ scope: fact.scope, content: fact.content, importance: fact.importance, unresolved: fact.unresolved })),
     entries: sources.entries.filter(isPublic).map(entry => ({ id: entry.id, kind: entry.kind, actor: entry.actor, content: entry.content, occurredAt: entry.occurredAt.toISOString() })),
     mood: sources.offset ? { direction: sources.offset.direction, intensity: sources.offset.intensity } : null,
+  }
+}
+
+export interface PublicStatusSources {
+  story: InterludeStory
+  nowLocal: string
+  scene: InterludeScene | null
+  /** Read with PUBLIC_VIEWER; rechecked here. */
+  entries: ScriptEntry[]
+  previous: string
+}
+
+/** Input of the public status line (roadmap 7), copied field by field from public records only (S4). */
+export function publicStatusRequest(sources: PublicStatusSources): PublicStatusRequest {
+  const { user: _user, relationship: _relationship, ...canon } = publicCanon(sources.story)
+  const scene = sources.scene?.audience === 'public' ? sources.scene : null
+  return {
+    nowLocal: sources.nowLocal, canon,
+    scene: scene ? { hook: scene.hook, summary: scene.summary } : null,
+    previous: sources.previous,
+    entries: sources.entries.filter(entry => entry.audience === 'public')
+      .map(entry => ({ kind: entry.kind, content: entry.content, occurredAt: entry.occurredAt.toISOString() })),
   }
 }
 

@@ -100,7 +100,13 @@ export class Runtime {
       const timer = setTimeout(() => controller.abort(), options.timeout)
       try {
         const response = await fetch(url, { method: 'POST', headers: options.headers, body: JSON.stringify(body), signal: controller.signal, redirect: options.redirect })
-        if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { response: { status: response.status } })
+        if (!response.ok) {
+          // Only a small, structured part of an error answer is kept, for retry hints (roadmap 12.7); it is never logged (S19).
+          const text = response.status === 429 ? (await response.text().catch(() => '')).slice(0, 16_384) : ''
+          let body: unknown
+          try { body = text ? JSON.parse(text) : undefined } catch { body = undefined }
+          throw Object.assign(new Error(`HTTP ${response.status}`), { response: { status: response.status, retryAfter: response.headers.get('retry-after') ?? undefined, body } })
+        }
         return await response.json() as T
       } finally { clearTimeout(timer); this.requests.delete(controller) }
     },

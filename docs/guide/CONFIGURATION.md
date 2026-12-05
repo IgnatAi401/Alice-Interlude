@@ -15,6 +15,7 @@
 | `LLM_COMPACTION_MODEL`、`LLM_ALTER_MODEL` | 压缩/整理、氛围分析用的模型，留空复用主模型 |
 | `LLM_MAX_TOKENS`、`LLM_TIMEOUT_SECONDS` | 主叙事输出上限与超时（秒） |
 | `LLM_VISION` | `true`/`false`，是否把图片发给模型 |
+| `STEAM_API_KEY` | 只在开启 `knowledge.feeds.steam` 时需要（变量名可用 `keyEnv` 改） |
 
 `LLM_*` 填了就优先于 `config.yaml` 的 `model` 设置，没填的项继续用 `config.yaml` 或默认值。
 
@@ -75,18 +76,23 @@ telegram:
 - `models`：每个模型一项。`thinking` 在 anthropic 协议只能是 `off`，gemini 可写 `off`、`minimal`、`low`、`medium`、`high` 或 `default`（Gemini 2.x 按 `thinkingTokens` 换成思考预算，`off` 为 0，`gemini-2.5-pro` 不能 `off`；Gemini 3 及以后不能关闭思考，`off` 按最低档 `minimal` 发送）；只有 anthropic 协议能设 `tools: true`；`images: true` 才会收图片；`price` 按日期列出每百万 token 美元价格，用于记账。
 - `routes`：`owner-chat`、`visitor-chat`、`background`、`memory`、`public-aux` 五类调用各自的候选顺序。
 
-目前（阶段 12a）每类调用只用第一个满足数据级别和能力的候选，带 `when` 的候选暂不使用，请求失败不会换模型；`budget`、`dailyRequests`、`turn` 只做校验，阶段 12b 才生效。改完先在主人私聊发 `/route` 看每类选中了谁，再 `/route probe` 确认每个模型可用。
+每类调用按顺序试候选，跳过数据级别或能力不符、正在冷却、免费额度用完和预算不够的。网络错误、超时、429、5xx、key 或参数被拒时换下一个；输出不是合法 JSON、被截断或缺必需内容时，每个回合换一次（和“缺可见回复重写”共用这一次）；模型拒答不换。还有后备时，单次请求最多等 `llm.turn.attemptSeconds` 秒（默认 25，最小 5）；一个回合（含补写和工具循环）不超过 `llm.turn.deadlineSeconds` 中该类别的秒数（默认访客 60、主人 90，其他类别用各自的超时），最多发 `llm.turn.maxRequests` 次请求（默认 6）。工具回合只在第一次请求成功前换模型，之后固定。
+
+- 冷却（只在内存，重启清零）：每日额度的 429 冷却到该服务额度日的零点（Gemini 为太平洋时间）；其他 429 按服务给的等待时间，没有则 60 秒；碰到消费上限的 429 整个服务停到下个账期，并提醒你。5xx、超时、连接失败连续 3 次冷却 5 分钟，之后翻倍，最长 1 小时；成功一次就清零。400、404 停用该模型，401、403 停用整个服务并提醒你；`/route probe` 通过后恢复。
+- `dailyRequests`：免费额度每天能发的请求数，按 `quotaTimezone` 的日期计（重启保持），失败的请求也算。
+- `budget`：`monthlyUsd` 是本月硬上限，绝不超出（填 0 停用这个服务）；`reserveUsd` 只留给 `/route probe`；`dailyUsd` 是每天上限；`timezone` 是账期时区。`pace: true` 时按天平摊：平摊线 =（`monthlyUsd` − `reserveUsd`）×（今天是本月第几天）/ 本月天数。候选写 `when: surplus` 时只在花费低于平摊线时使用，`when: ample` 还要再留出 `ampleMarginUsd`（默认 0.5）；不写 `when` 只受硬上限约束。发请求前按输入长度和输出上限估价并占住，收到用量后按实际结算；超时没有用量的按估价记作“待核对”。宿主估算有误差，`/route spend <美元>` 可以按后台账单校准。
+- 所有对话候选都不可用时，网站访客收到 429（`code: "model_unavailable"`，`Retry-After` 到最早恢复的时刻）和一句角色化回复，其他私聊收到一次提示（每小时最多一次），主人收到“模型暂不可用”，后台推进本轮跳过。这种情况会提醒你，每小时最多一次。模型请求（整条候选链都失败后）连续失败 3 次也会提醒你，每小时最多一次；不写 `llm` 段时同样有效。Gemini 3 有的型号不接受 `minimal`（如 `gemini-3.8-flash`），`thinking: off` 会被它拒绝，这类型号写 `low`。改完先在主人私聊发 `/route` 看每类选中了谁，再 `/route probe` 确认每个模型可用。
 
 ## 生活、记忆和日志
 
 - `runtime.userMessageDebounceSeconds`：等待短时连续消息，默认 2 秒。
-- `runtime.autoAdvanceEnabled`、`autoAdvanceIntervalMinutes`、`restWindows`：后台生活节奏。
+- `runtime.autoAdvanceEnabled`、`autoAdvanceIntervalMinutes`（默认 90 分钟）、`autoAdvanceJitterMinutes`（默认 10）、`restWindows`：后台生活节奏。只有主人私聊和后台推进会推进 Alice 的主时间线，访客聊天不会。
 - `runtime.urge.enabled`：默认 `false`。开启后常规推进间隔会随对话和 Alice 的生活状态伸缩：最近私聊越密集，推进越快（最多快 `activeMultiplier`=1.4 倍，按 `halfLifeMinutes`=90 分钟慢慢回落）；后台剧情会给出她当前的状态（玩手机 ×1.4、空闲 ×1、忙 ×0.7、躺着 ×0.5、睡觉 ×0.15），你发消息会把她从躺着/睡觉叫醒到玩手机。状态超过 2 小时没更新时，休息窗口内乘 `restMultiplier`（0.6），不再直接换成窗口里的长间隔。对话后的 10/20 分钟短期补写不受影响。
 - `runtime.conversationFollowUpMinutes`：对话结束后的短期生活补写。
 - `runtime.splitReplyMessages` 和打字延迟：自然拆分多条回复。`typingJitterRatio`（默认 0.3）让每段打字时间上下随机浮动约 30%，填 0 恢复固定延迟；模型回复很快时，首条气泡也会按字数等够打字时间再发，等待中收到新消息会合并重写。
 - `runtime.allowProactiveMessages`：是否允许主动可见联系，默认关闭。
 - `memory`：场景压缩阈值、事实数量、人物变化证据和冷却期；检索为全文索引（中文三字片段）与重要度排序。
-- `memory.publicOwnerProfile`：非主人聊天（其他私聊、群聊，以后的网站）里 Alice 可以知道的主人信息，默认为空。这些聊天看不到 `storyDefaults.userProfile`、`relationship` 和主人的私密记忆；只在这里写愿意公开的内容。
+- `memory.publicOwnerProfile`：旧配置，只在知识库目录里没有 `about.md` 时作为主人介绍使用；请把内容移到 `about.md`，以后的版本会删除这一项。
 - `memory.visitorDigestLimit`：主人私聊时附上最近活跃的几位访客（其他私聊、群聊、网站）各自最后 4 句对话，让你可以问 Alice“最近谁来过”，默认 5 位，`0` 关闭；只看 `memory.visitorDigestDays`（默认 3）天内活跃过的。附了这些内容的回合，Alice 记下的事实都按私密处理。
 - `memory.publicDigestEnabled`：默认 `false`。开启后，后台会只用公开条目和公开事实另外生成一份场景摘要、剧情弧、continuity 和氛围描述，给非主人聊天使用（关闭时这些聊天看不到这几项）。每次生成是一次额外的压缩模型调用。可用 `/interlude.context.public` 检查生成结果。
 - `memory.publicDigestEntryThreshold`：公开版每积累多少条新的公开条目刷新一次，默认 20；第一次只要 3 条。
@@ -101,6 +107,50 @@ telegram:
 - `logging.dumpRequests`：仅在 `logging.verbosity` 为 `diagnostic` 时生效，把每次发给模型的完整请求写到 `data/debug/requests/`（不含 API key），用于隐私隔离检查。文件包含私密内容，检查完请删除，平时保持关闭。
 - `blindMode.enabled`：关闭管理命令及业务日志，仅保留周期健康心跳；恢复需要改配置并重启。
 - `browser.enabled`：可选本机 Chrome 网页观察，默认关闭。其它浏览参数控制域名、超时、页数和文本预算。
+
+## 主人知识库
+
+知识库放“可以告诉任何访客的、关于你和这个站点的事”。非主人聊天（网站、其他私聊、群聊）看不到 `storyDefaults.userProfile`、`relationship` 和你的私密记忆，Alice 在这些聊天里说你的事**只能**依据知识库；没写的她会说不知道。
+
+- `knowledge.dir`：默认 `~/AliceWorkspace/profile`。目录结构：
+  ```text
+  profile/
+    about.md       核心介绍，每轮都给 Alice，建议 800 字以内
+    projects.md    其他文件随意命名，按 ## 二级标题切块，按聊天话题检索
+    faq.md
+  ```
+  文件开头可写 frontmatter：`title`（标题）、`updated`（如 `2026-11`，Alice 会说成“上个月”这类相对时间）。
+- `knowledge.topK`：每轮最多检索几块，默认 4；`knowledge.maxChars`：每轮注入总字数上限（含 `about.md`），默认 3000。
+- 改文件、删文件下一条消息就生效，不用重启。只读目录里的 `.md` 普通文件（子目录最多 3 层），符号链接、隐藏文件、单个超过 50 KB 的文件、总量超过 500 KB 或超过 200 个的部分都会忽略，`/kb` 能看到警告。
+- 主人私聊同样带上这些内容；后台生活推进不带。
+- 知识库里的内容会发给模型服务、可能被 Alice 说给任何人，不要写不想公开的事。
+
+### 自动导入（`knowledge.feeds`）
+
+每个来源单独开关，默认全部关闭；开启后每天抓一次，写成 `feeds/<来源>.md`（程序整文件覆盖，不要手改）。只保留最近 30 天、每个来源不超过 2 000 字。
+
+| 来源 | 配置 | 内容 |
+| --- | --- | --- |
+| `github` | `user` | 公开动态：提交、新仓库、发布、收藏等 |
+| `rss` | `url`（必须 https）、`title` | 最近 10 篇文章的标题、日期、链接、摘要 |
+| `bangumi` | `user` | 公开收藏的变动（看过、在看、评分、短评） |
+| `steam` | `steamId`（17 位）、`keyEnv` | 最近两周玩过的游戏和时长；资料需公开，key 只放 `.env` |
+
+断网、账号填错、对方返回超过 1 MB 或跳转到别的网站时，这次导入作废、旧文件保留，3 小时后再试；`/kb` 能看到每个来源最近一次的结果，`/kb_feeds` 立即抓一次。关掉某个来源后它的旧文件不会自动删除，不想要就手动删掉。
+
+### 采访（`knowledge.interview`）
+
+Alice 每天最多问你 `maxPerDay` 个问题（默认 1，0 关闭），只在 10:00–22:00、休息时段以外。问题先从访客问过两次以上、知识库里没有的话题里挑，没有就用内置的自我介绍问题，问过的不再问。
+
+你回答后（问完后的下一条私聊消息），程序把回答整理成一段草稿，另发一条带按钮的预览：
+
+- [写入知识库]：把预览里那段原文追加到 `interview/<年-月>.md`，之后访客回合可以检索到；
+- [只私下记住]：存成一条只有你能看到的记忆，不进知识库；
+- [不要]：直接删除，不留记录。
+
+按钮 `candidateTtlHours`（默认 24）小时内有效；回答等待时间也是这么长。草稿在你点按钮前不会进入任何对话。想删已写入的内容，直接改 `interview/` 下的文件。`/kb_interview` 可以立即安排一个问题。
+
+访客问到知识库里没有的事时，Alice 会记下话题（只记主题和问过的人数，不记是谁），你私聊时她能看到最近的几个；`/kb` 查看，`/kb_gaps_clear` 清空。
 
 ## 工具（仅主人私聊）
 
@@ -134,6 +184,8 @@ web:
   maxStreamsPerVisitor: 3
   guestIdleMinutes: 60
   renamesPerMonth: 3
+  maxConcurrentTurns: 3
+  maxQueuedTurns: 20
 ```
 
 - `basePath`：Alice 在 `api.ignat.ai` 上占用的一级路径，其他路径留给以后的服务。公网上只有 `<basePath>/api/*` 转到 Alice，`/` 与 `<basePath>/` 由独立的文档站提供（见部署说明）。
@@ -146,6 +198,8 @@ web:
   - 这些计数都在内存里，重启后清零。另有固定的输错限制：同一 IP 每小时最多输错 20 次、同一个码每小时最多被输错 10 次，超过后返回 429（正确的密码也要等）。
 - `guestIdleMinutes`：访客码闲置多少分钟后作废，默认 60。
 - `renamesPerMonth`：每个身份每月（按故事时区的自然月）最多改名几次，默认 3；`0` 表示不能改名。
+- `maxConcurrentTurns`：非主人回合（网站访客、其他私聊、群聊发言、访客的延迟回复）同时最多几个，默认 3，最大 20。不同访客的回复可以同时生成，同一访客始终一次一轮；主人私聊和后台推进不占这些名额，也不等访客。
+- `maxQueuedTurns`：等待名额的回合最多几个，默认 20；按访客轮流，刚轮到过的排到后面。排满时新来的访客收到 429（`code: "busy"`、一句角色化的 `reply`、`Retry-After: 30`），不计入每日轮数；其他私聊收到一句“稍等”（每 5 分钟最多一次）；群聊这次不发言。已经在排队或正在回复的访客再发消息，会并进他的下一轮。排队和生成期间网站持续推送 typing，回合结束（包括决定稍后再回）时停止。
 - 访客记录（含作废访客码留下的记录）和网页聊天记录默认长期保存，说明页告知为“对话会被保存，站长（主人）可以查看”。只有把 `memory.visitorTtlDays` 设为大于 0 并开启 `memory.consolidateEnabled`，才会按天数删除（说明页随之显示天数）。删除单个访客用 `/visitor_forget`。
 - 每日轮数上限：所有非主人回合（网站访客、其他私聊、群聊发言）每天共用一个上限，默认 200，按故事时区零点重置；主人不受限。上限不在配置文件里，用 `/quota 300` 随时修改。用完后网站返回 429，响应体带 `code: "daily_limit"`、一句角色化的 `reply` 和 `Retry-After`（秒，到次日零点）。
 

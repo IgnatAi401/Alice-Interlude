@@ -8,6 +8,8 @@ const TABLES: Record<string, boolean> = {
   interlude_approval: true, interlude_web_message: true, interlude_web_visitor: false,
   // Model request bookkeeping (roadmap 12.7): no content, not a memory table.
   interlude_model_usage: true,
+  // Interview drafts awaiting the owner's button (roadmap 4.10.6): never read into a context, not a memory table.
+  interlude_kb_candidate: true,
 }
 
 type Row = Record<string, any>
@@ -67,6 +69,9 @@ export class Storage {
             values.push(...operand as SQLInputValue[])
           } else if (operator === '$startsWith' && typeof operand === 'string') {
             add(`${field} LIKE ? ESCAPE '\\'`, `${operand.replace(/[\\%_]/g, '\\$&')}%`)
+          } else if (operator === '$notStartsWith' && typeof operand === 'string') {
+            // A missing field counts as not matching, so rows without an audience stay in (S6: treated as private).
+            add(`(${field} IS NULL OR ${field} NOT LIKE ? ESCAPE '\\')`, `${operand.replace(/[\\%_]/g, '\\$&')}%`)
           } else {
             const op = ({ $gt: '>', $gte: '>=', $lte: '<=' } as Record<string, string>)[operator]
             if (!op) throw new Error('Unsupported storage query operator.')
@@ -150,6 +155,8 @@ export class Storage {
   }
 
   getMeta(key: string) { return this.db.prepare('SELECT value FROM runtime_meta WHERE key = ?').get(key)?.value as string | undefined }
+  /** Remove every key starting with prefix (LIKE wildcards in the prefix are escaped). */
+  deleteMetaPrefix(prefix: string) { this.db.prepare(`DELETE FROM runtime_meta WHERE key LIKE ? ESCAPE '\\'`).run(`${prefix.replace(/[\\%_]/g, '\\$&')}%`) }
   setMeta(key: string, value: string) { this.db.prepare('INSERT INTO runtime_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value) }
   /** Main database file size (page_count × page_size; the WAL is not counted). */
   sizeBytes() {

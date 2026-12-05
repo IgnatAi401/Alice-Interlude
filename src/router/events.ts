@@ -11,6 +11,8 @@ export type OutboundChannel = InboundChannel | 'telegram-channel'
 /** Adapter-private way back to where an event came from. */
 export interface ReplyHandle {
   send(text: string): Promise<unknown>
+  /** Optional "typing" indicator; the core keeps it on while the turn is queued or generating. */
+  typing?(active: boolean): void
 }
 
 export interface InboundEvent {

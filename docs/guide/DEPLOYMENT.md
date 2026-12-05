@@ -75,5 +75,15 @@ Alice 运行在**服务器 Mac**上，与已有的 Cloudflare Tunnel `JMComic-Ne
    - `curl -i 'https://api.ignat.ai/alice/api/history?visitorId=v_0000000000000000'` 返回 JSON 的 401（身份号不存在）。返回 HTML 404：None 路由没建好，请求被文档站截走了；返回 502：Tunnel 通了，但服务器 Mac 上的 Alice 没运行或没 `/web on`。
 4. 建议在 Cloudflare 控制台 → 安全性 → WAF → 速率限制规则，给以 `/alice/api/` 开头的路径加一条限流（免费版可建 1 条）。
 
-开机自启（LaunchAgent）属于阶段 6，目前需要手动启动 Alice（cloudflared 已随 comic 服务在运行）。
+开机自启、Tunnel 与连接由你自己的系统管理，Alice 本身不负责；按你的方式启动 `pnpm dev` 或 `pnpm start` 即可。
 
+## 6. 多模型路由的外部上限
+
+写了 `llm` 段并用 Gemini 与 DeepSeek 时，宿主会按 `budget` 控制花费，但估算有误差，还需要两道你在服务商后台手动设置的硬上限：
+
+1. Gemini 用两个 Google 项目：免费 key 所在的项目**不要开结算**（开了就不再是免费层）；付费 key 放在另一个项目。
+2. 在 AI Studio 给付费项目设消费上限，金额等于赠额（与 `budget.monthlyUsd` 一致）。
+3. DeepSeek 账户只充值、不开自动续费，余额本身就是上限。
+4. 启用免费 key 处理访客前，网站告知要写明“对话会交给第三方 AI 模型服务处理”（内置说明页已写；Alice-Web 门前告示与 API-Page `/alice/` 需在各自项目里补上）。
+
+每月对一次账：在主人私聊发 `/route` 看宿主估算，与 AI Studio、DeepSeek 后台比较；差得多时用 `/route spend <美元> <provider>` 校准。

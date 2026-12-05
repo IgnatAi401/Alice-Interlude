@@ -23,7 +23,8 @@ function parts(content: unknown[]): GeminiPart[] {
 
 /**
  * Gemini 2.x takes thinkingBudget (and rejects thinkingLevel); Gemini 3 and later take thinkingLevel and cannot
- * switch thinking off, so off there means minimal, the lowest level. 2.5 Pro cannot go to budget 0 either.
+ * switch thinking off, so off there means minimal. Some 3.x models reject minimal too (gemini-3.8-flash answers
+ * 400): /route probe shows it, and such a model needs thinking: low. 2.5 Pro cannot go to budget 0 either.
  */
 export function geminiThinking(model: string, thinking: string, tokens: number) {
   if (thinking === 'default') return { config: undefined, thinks: true }

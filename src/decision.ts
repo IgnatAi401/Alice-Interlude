@@ -190,7 +190,7 @@ export function normalizeDecision(raw: NarrativeDecision, from: Date, now: Date,
   // inherit the audience of the chat that caused them.
   const scriptAudience = phase === 'advance' ? normalizeClassifiedAudience(raw?.scriptAudience) : 'private'
   const intents = Array.isArray(raw?.intents) ? raw.intents
-    .filter(intent => !isRecord(intent) || intent.type !== 'follow-up-commitment')
+    .filter(intent => !isRecord(intent) || typeof intent.type !== 'string' || !HOST_INTENT_TYPES.has(intent.type))
     .filter(intent => validIntent(intent, from, now, memory))
     .map(intent => ({ ...intent, participantId: permittedOrGlobal(intent.participantId, currentParticipantId, permittedParticipantIds) }))
     .slice(0, 8)
@@ -243,6 +243,16 @@ export function normalizeInteraction(value: unknown, now: Date, runtime: Runtime
 export function validMemory(value: unknown): value is MemoryDraft {
   return isRecord(value) && typeof value.category === 'string' && typeof value.content === 'string' && !!value.content.trim()
 }
+
+/**
+ * Intent types only the host creates. Their payloads are trusted by the due-intent handlers (a delivery-retry
+ * rewrites the entry it names, a tool-result carries command output), so model output may never create them;
+ * follow-up commitments arrive through their own field.
+ */
+export const HOST_INTENT_TYPES = new Set([
+  'follow-up-commitment', 'split-message', 'delivery-retry', 'narrative-retry', 'tool-result', 'interview',
+  'cross-conversation-message', 'browser-research', 'proactive-check',
+])
 
 export function validIntent(value: unknown, from: Date, now: Date, memory?: MemoryConfig): value is IntentDraft {
   if (!isRecord(value) || typeof value.type !== 'string' || typeof value.summary !== 'string') return false

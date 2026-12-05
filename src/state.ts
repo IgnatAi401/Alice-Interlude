@@ -96,6 +96,7 @@ export function normalizeParticipantState(value: unknown): ParticipantState {
     pendingReplyCount: Math.max(0, Math.floor(typeof record.pendingReplyCount === 'number' ? record.pendingReplyCount : 0)),
     lastUserMessageAt: typeof record.lastUserMessageAt === 'string' ? record.lastUserMessageAt : undefined,
     lastCharacterMessageAt: typeof record.lastCharacterMessageAt === 'string' ? record.lastCharacterMessageAt : undefined,
+    cursorAt: typeof record.cursorAt === 'string' ? record.cursorAt : undefined,
   }
 }
 
@@ -202,4 +203,15 @@ export function normalizeDatabaseRow(table: string, value: unknown): any {
 export function narrativeCursor(story: InterludeStory, now: Date) {
   const cursor = toDate(story.cursorAt) ?? now
   return cursor > now ? now : cursor
+}
+
+/**
+ * Start of a visitor turn (roadmap 5.7.2): the later of its own cursor and the main cursor. The main
+ * timeline before story.cursorAt is already written by owner/background turns, so a returning visitor
+ * never asks the model to fill a week of Alice's life inside that visitor's scope.
+ */
+export function participantCursor(story: InterludeStory, participant: InterludeParticipant, now: Date) {
+  const main = narrativeCursor(story, now)
+  const own = toDate(normalizeParticipantState(participant.state).cursorAt)
+  return own && own > main ? (own > now ? now : own) : main
 }

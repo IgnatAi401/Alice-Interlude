@@ -86,6 +86,8 @@ export interface ParticipantState {
   pendingReplyCount: number
   lastUserMessageAt?: string
   lastCharacterMessageAt?: string
+  /** Narrative cursor of a non-owner relationship (roadmap 5.7): its turns start here and never move story.cursorAt. */
+  cursorAt?: string
 }
 
 export interface StoryAutomationState {
@@ -451,6 +453,8 @@ export interface NarrativeDecision {
   statePatch?: Partial<ParticipantState>
   /** Optional outbound actions aimed at other accounts in the same main story. */
   crossConversationActions?: ConversationActionDraft[]
+  /** Public chat turns only: a question about the owner that <owner_profile> could not answer (roadmap 4.10.6). */
+  knowledgeGap?: { topic?: unknown }
   /** Optional visible reply to the configured Telegram group that caused this turn. */
   groupReply?: {
     mode: 'none' | 'immediate'
@@ -512,9 +516,26 @@ export interface NarrativeRequest {
   followUpCommitments?: NarrativeIntent[]
   /** Owner turns only: visitor records, rendered inside <visitor_notes> as quoted material. */
   visitorNotes?: VisitorNote[]
-  /** Public turns only: memory.publicOwnerProfile, what may be said about the owner. */
-  publicOwnerProfile?: string
+  /** Chat turns (owner and public): the knowledge base (roadmap 4.10), rendered inside <owner_profile> as quoted material. */
+  ownerProfile?: OwnerProfile
+  /** Public turns: what Alice is doing now, one line written from public material only (roadmap 7, 5.7.2). */
+  publicStatus?: PublicStatus
+  /** Public chat turns: the model may report a knowledgeGap topic (roadmap 4.10.6). */
+  askKnowledgeGap?: boolean
+  /** Owner chat turns only: topics visitors asked about that <owner_profile> lacked, rendered as quoted data (S10). */
+  knowledgeGaps?: Array<{ topic: string; count: number; lastAt: string }>
 }
+
+/** The public status line and when it was written. */
+export interface PublicStatus { text: string; at: string }
+
+/** about.md (or memory.publicOwnerProfile as fallback) plus the sections matching this turn. All public (S15). */
+export interface OwnerProfile {
+  about: string
+  sections: OwnerProfileSection[]
+}
+
+export interface OwnerProfileSection { source: string; title: string; section?: string; updated?: string; text: string }
 
 export interface VisitorNote {
   audience: string
@@ -553,6 +574,21 @@ export interface NarrativeProvider {
   analyzeAlter?(request: AlterAnalysisRequest, config: AlterSystemConfig): Promise<AlterAnalysisDecision>
   /** Website visitor name check; a throw makes the website refuse the name (fail closed). */
   reviewVisitorName(request: VisitorNameReviewRequest): Promise<VisitorNameReviewDecision>
+  /** Owner interview (roadmap 4.10.6): the owner's answer → one knowledge draft, or skip. Private data. */
+  draftKnowledge?(request: KnowledgeDraftRequest): Promise<KnowledgeDraftDecision>
+}
+
+export interface KnowledgeDraftRequest {
+  question: string
+  heading: string
+  /** The owner's own messages after the question, verbatim. */
+  answer: string
+  characterName: string
+}
+
+export interface KnowledgeDraftDecision {
+  /** Empty when the answer gives nothing to publish. */
+  text: string
 }
 
 export interface VisitorNameReviewRequest {
@@ -677,6 +713,20 @@ export interface PublicDigestRequest {
   mood: { direction: EmotionalOffset['direction']; intensity: number } | null
 }
 
+/**
+ * Input of the public status line (roadmap 7): public canon, the public scene and the newest public entries.
+ * Plain data copied by context/public.ts, like PublicDigestRequest.
+ */
+export interface PublicStatusRequest {
+  nowLocal: string
+  canon: Record<string, unknown>
+  scene: { hook: string; summary: string } | null
+  previous: string
+  entries: Array<{ kind: string; content: string; occurredAt: string }>
+}
+
+export interface PublicStatusDecision { status?: string }
+
 export interface PublicDigestDecision {
   scene?: { hook?: string; summary?: string; close?: boolean }
   arc?: { title?: string; summary?: string }
@@ -701,6 +751,7 @@ export interface NarrativeCompactor {
   compact(request: CompactionRequest): Promise<CompactionDecision>
   compactOverlay(request: OverlayCompactionRequest): Promise<OverlayCompactionDecision>
   compactPublic(request: PublicDigestRequest): Promise<PublicDigestDecision>
+  publicStatus(request: PublicStatusRequest): Promise<PublicStatusDecision>
   consolidateFacts(request: FactConsolidationRequest): Promise<FactConsolidationDecision>
 }
 

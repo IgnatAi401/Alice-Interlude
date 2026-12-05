@@ -155,14 +155,17 @@ export function resolveRouting(input: unknown, legacy: LegacyModelSettings, stor
     if (routesRaw[category] === undefined) throw new Error(`llm.routes 缺少 ${category}。`)
     return [category, chain(category, routesRaw[category], models)]
   })) as Routing['routes']
-  const turnRaw = raw.turn === undefined ? {} : fields(raw.turn, 'llm.turn', ['deadlineSeconds', 'maxRequests'])
+  const turnRaw = raw.turn === undefined ? {} : fields(raw.turn, 'llm.turn', ['deadlineSeconds', 'maxRequests', 'attemptSeconds'])
   const deadlines = turnRaw.deadlineSeconds === undefined ? { 'owner-chat': 90, 'visitor-chat': 60 }
     : Object.fromEntries(Object.entries(fields(turnRaw.deadlineSeconds, 'llm.turn.deadlineSeconds', CALL_CATEGORIES))
       .map(([key, value]) => [key, num(value, `llm.turn.deadlineSeconds.${key}`, undefined, true)]))
   return {
     source: 'llm', models, routes,
     vision: CALL_CATEGORIES.filter(isChat).some(category => routes[category].some(candidate => models[candidate.model].images)),
-    turn: { deadlineSeconds: deadlines, maxRequests: num(turnRaw.maxRequests, 'llm.turn.maxRequests', 6, true) },
+    turn: {
+      deadlineSeconds: deadlines, maxRequests: num(turnRaw.maxRequests, 'llm.turn.maxRequests', 6, true),
+      attemptSeconds: Math.max(5, num(turnRaw.attemptSeconds, 'llm.turn.attemptSeconds', 25, true)),
+    },
   }
 }
 

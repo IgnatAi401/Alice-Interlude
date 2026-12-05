@@ -10,7 +10,7 @@ import { commandMenu, registerCommands } from './commands'
 import { assertMacOS, readTelegramEnvironment, TelegramBot, telegramPrivateEvent } from './adapters/telegram-private'
 import { admitInbound, routeInbound } from './router/router'
 import type { AdapterInboundEvent } from './router/events'
-import { QUOTA_REPLY } from './router/quota'
+import { BUSY_REPLY, QUOTA_REPLY, UNAVAILABLE_REPLY } from './router/quota'
 import { WebServer } from './adapters/web'
 import { runMigrations } from './memory/migrate'
 import { dailyBackup } from './backup'
@@ -46,12 +46,36 @@ export async function start() {
   runtime.bots.push(bot)
   const service = new InterludeService(runtime, config, env)
   if (!config.blindMode?.enabled) registerCommands(runtime, service)
+  // At most one "no model now" notice per chat per hour; "busy" passes in minutes, so every 5 minutes.
+  const unavailableNotices = new Map<string, number>()
+  const firstUnavailableNotice = (key: string, windowMs = 3_600_000) => {
+    const last = unavailableNotices.get(key) ?? 0
+    if (Date.now() - last < windowMs) return false
+    unavailableNotices.set(key, Date.now())
+    return true
+  }
   // Every private and web message goes through the router: tier first, then the daily quota (owner exempt).
   const receive = async (adapterEvent: AdapterInboundEvent) => {
     const event = routeInbound(adapterEvent, { ownerChatId: env.ownerChatId })
-    if (!admitInbound(event, service.quota)) return 'limited' as const
-    const accepted = await service.receive(event)
-    if (!accepted && event.tier !== 'owner') service.quota.refund(event.receivedAt)
+    // Checked before the quota, so a visitor turn that no model could serve does not use up a daily turn (roadmap 12.5).
+    if (event.tier !== 'owner') {
+      const available = await service.llm.availability('visitor-chat', 'session')
+      if (!available.ok) return { unavailable: Math.max(60, Math.ceil(((available.retryAt || Date.now() + 3_600_000) - Date.now()) / 1000)) }
+      // Visitor queue full (roadmap 5.7.3): refused before the quota, so the turn is not counted. The owner never queues.
+      if (!service.acceptsVisitorTurn(event.participantKey)) return 'busy' as const
+    }
+    if (!admitInbound(event, service.quota)) {
+      if (event.tier !== 'owner') service.releaseVisitorHold(event.participantKey)
+      return 'limited' as const
+    }
+    const accepted = await service.receive(event).catch(error => {
+      if (event.tier !== 'owner') service.releaseVisitorHold(event.participantKey)
+      throw error
+    })
+    if (!accepted && event.tier !== 'owner') {
+      service.quota.refund(event.receivedAt)
+      service.releaseVisitorHold(event.participantKey)
+    }
     return accepted
   }
   // Always built so /web can open the port at runtime; it listens only while the switch is on.
@@ -64,6 +88,7 @@ export async function start() {
     characterName: config.storyDefaults.characterName,
     visitorTtlDays: config.memory?.visitorTtlDays ?? 0,
     renamed: (visitorId, name) => service.journalRename(visitorId, name),
+    revoked: visitorId => service.revokeWebVisitor(visitorId),
   })
   service.attachWeb(web)
   // Daily backup: checked at startup and hourly; the file for the local day makes it once a day.
@@ -124,7 +149,10 @@ export async function start() {
         if (!config.runtime.captureDirectMessages) return
         const event = telegramPrivateEvent(session)
         // One notice per chat per day; later messages that day are dropped silently.
-        if (await receive(event) === 'limited' && service.quota.firstRefusal(event.participantKey)) await event.reply.send(QUOTA_REPLY).catch(() => undefined)
+        const result = await receive(event)
+        if (result === 'limited' && service.quota.firstRefusal(event.participantKey)) await event.reply.send(QUOTA_REPLY).catch(() => undefined)
+        if (typeof result === 'object' && firstUnavailableNotice(event.participantKey)) await event.reply.send(UNAVAILABLE_REPLY).catch(() => undefined)
+        if (result === 'busy' && firstUnavailableNotice(`busy:${event.participantKey}`, 300_000)) await event.reply.send(BUSY_REPLY).catch(() => undefined)
       }
       else await service.receiveGroup(session)
     // Always subscribed: /tools can turn on mid-run, and handleCallback refuses approvals while it is off.

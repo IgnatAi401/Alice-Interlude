@@ -5,6 +5,7 @@ import { MODEL_NAME_PATTERN } from './llm/anthropic'
 import { assertModelBaseUrl, resolveRouting } from './llm/config'
 import type { Routing } from './llm/types'
 import { AgencyConfig, AlterSystemConfig } from './types'
+import { DEFAULT_KNOWLEDGE_CONFIG, type KnowledgeConfig } from './knowledge/knowledge'
 
 export interface Config {
   /** Immersive operation that suppresses logs and management commands. */
@@ -27,6 +28,8 @@ export interface Config {
   web?: WebConfig
   /** Human-readable archive data/journal/ (roadmap 4.11); on by default, local files only. */
   journal?: JournalConfig
+  /** Owner knowledge base (roadmap 4.10): Markdown files injected as <owner_profile> into chat turns. */
+  knowledge?: KnowledgeConfig
   /** Parsed model routing (roadmap 12): from the llm section, or from LLM_* when it is absent. Computed, not a file key. */
   routing?: Routing
 }
@@ -64,6 +67,10 @@ export interface WebConfig {
   guestIdleMinutes: number
   /** Successful name changes allowed per calendar month (story timezone); 0 locks the name. */
   renamesPerMonth: number
+  /** Non-owner turns (website, other private chats, groups) running at once (roadmap 5.7.3); the owner never waits for these. */
+  maxConcurrentTurns: number
+  /** Turns waiting for a slot; beyond this a new visitor gets "busy" (web 429 `busy`). */
+  maxQueuedTurns: number
 }
 
 /** On/off is not here: the owner flips it with /tools (switches.ts). */
@@ -156,7 +163,7 @@ export interface MemoryConfig {
   overlayMonthlyWindowDays?: number
   overlayWeeklySummaryCharacters?: number
   overlayMonthlySummaryCharacters?: number
-  /** What public turns (other chats, groups, later the website) may know about the owner; empty by default. */
+  /** Fallback for knowledge-base about.md while that file is missing (roadmap 4.10.3); to be removed later. */
   publicOwnerProfile?: string
   /** Generate the public scene/arc/continuity with separate public-only model calls (roadmap §4.6). */
   publicDigestEnabled?: boolean
@@ -369,7 +376,7 @@ export const DEFAULT_CONFIG: Config = {
     proactiveWillingnessThreshold: 0.65, sweepIntervalMinutes: 5, minimumAdvanceMinutes: 30, maxStoriesPerSweep: 20,
     contextEntryLimit: 30, memoryLimit: 20, maxScriptCharacters: 8000, maxMessageCharacters: 2000,
     minimumDelayedReplySeconds: 10, maximumDelayedReplyMinutes: 1440, cancelDelayedRepliesOnUserMessage: true,
-    autoAdvanceEnabled: true, autoAdvanceIntervalMinutes: 40, autoAdvanceJitterMinutes: 5,
+    autoAdvanceEnabled: true, autoAdvanceIntervalMinutes: 90, autoAdvanceJitterMinutes: 10,
     conversationFollowUpMinutes: [10, 20], conversationFollowUpJitterMinutes: 1,
     restWindows: [{ enabled: true, label: 'night sleep', start: '23:00', end: '07:00', minIntervalMinutes: 120, maxIntervalMinutes: 240 }],
     urge: { enabled: false, activeMultiplier: 1.4, restMultiplier: 0.6, halfLifeMinutes: 90 },
@@ -386,8 +393,9 @@ export const DEFAULT_CONFIG: Config = {
     exec: { workdir: '~/AliceWorkspace', timeoutSeconds: 60, maxOutputChars: 8_000, approvalTtlMinutes: 10, maxPending: 3 } },
   web: { port: 8787, basePath: '/alice', serveRootPage: true, siteUrl: 'https://alice.ignat.ai',
     perVisitorPerMinute: 6, perVisitorPerHour: 60, perIpPerMinute: 6, perIpPerHour: 60, turnsPerIpPerDay: 40,
-    newVisitorsPerIpPerHour: 5, newVisitorsPerIpPerDay: 10, newVisitorsPerHour: 30, maxStreamsPerVisitor: 3, guestIdleMinutes: 60, renamesPerMonth: 3 },
+    newVisitorsPerIpPerHour: 5, newVisitorsPerIpPerDay: 10, newVisitorsPerHour: 30, maxStreamsPerVisitor: 3, guestIdleMinutes: 60, renamesPerMonth: 3, maxConcurrentTurns: 3, maxQueuedTurns: 20 },
   journal: { enabled: true, dir: 'data/journal' },
+  knowledge: { ...DEFAULT_KNOWLEDGE_CONFIG },
   logging: { level: 'info', verbosity: 'standard', format: 'layered', colors: true, colorTheme: 'dark', kaomoji: true,
     logScriptPreview: false, logMessageContent: false, dumpRequests: false, previewLength: 500 },
 }
@@ -485,6 +493,19 @@ export function resolveConfig(input: unknown, env: NodeJS.ProcessEnv = {}): Conf
   if (config.browser && (!['deferred-only', 'allow-immediate'].includes(config.browser.mode)
     || !['domcontentloaded', 'networkidle2'].includes(config.browser.waitUntil))) throw new Error('browser 配置无效。')
   if (typeof config.journal!.enabled !== 'boolean' || typeof config.journal!.dir !== 'string' || !config.journal!.dir.trim()) throw new Error('journal.enabled 必须是 true/false，journal.dir 不能为空。')
+  const knowledge = config.knowledge!
+  if (!knowledge.dir.trim()) throw new Error('knowledge.dir 不能为空。')
+  if (!Number.isInteger(knowledge.topK) || knowledge.topK > 10) throw new Error('knowledge.topK 必须是 0 到 10 的整数。')
+  if (!Number.isInteger(knowledge.maxChars) || knowledge.maxChars < 500 || knowledge.maxChars > 10_000) throw new Error('knowledge.maxChars 必须是 500 到 10000 的整数。')
+  const { feeds, interview } = knowledge
+  if (feeds.rss.enabled && !/^https:\/\/[^\s]+$/.test(feeds.rss.url.trim())) throw new Error('knowledge.feeds.rss.url 必须是 https:// 地址。')
+  for (const source of ['github', 'bangumi'] as const) {
+    if (feeds[source].enabled && !/^[A-Za-z0-9_.-]{1,64}$/.test(feeds[source].user.trim())) throw new Error(`knowledge.feeds.${source}.user 不能为空，只能含字母、数字、_ . -。`)
+  }
+  if (feeds.steam.enabled && !/^\d{17}$/.test(feeds.steam.steamId.trim())) throw new Error('knowledge.feeds.steam.steamId 必须是 17 位数字。')
+  if (feeds.steam.enabled && !/^[A-Z][A-Z0-9_]*$/.test(feeds.steam.keyEnv.trim())) throw new Error('knowledge.feeds.steam.keyEnv 必须是环境变量名。')
+  if (!Number.isInteger(interview.maxPerDay) || interview.maxPerDay > 5) throw new Error('knowledge.interview.maxPerDay 必须是 0 到 5 的整数。')
+  if (!Number.isInteger(interview.candidateTtlHours) || interview.candidateTtlHours < 1 || interview.candidateTtlHours > 168) throw new Error('knowledge.interview.candidateTtlHours 必须是 1 到 168 的整数。')
   const tools = config.tools!
   for (const value of [tools.maxSteps, tools.recall.maxResults, tools.skills.maxChars, tools.exec.timeoutSeconds,
     tools.exec.maxOutputChars, tools.exec.approvalTtlMinutes, tools.exec.maxPending]) {
@@ -495,10 +516,12 @@ export function resolveConfig(input: unknown, env: NodeJS.ProcessEnv = {}): Conf
   }
   const web = config.web!
   for (const value of [web.port, web.perVisitorPerMinute, web.perVisitorPerHour, web.perIpPerMinute, web.perIpPerHour, web.turnsPerIpPerDay,
-    web.newVisitorsPerIpPerHour, web.newVisitorsPerIpPerDay, web.newVisitorsPerHour, web.maxStreamsPerVisitor, web.guestIdleMinutes]) {
+    web.newVisitorsPerIpPerHour, web.newVisitorsPerIpPerDay, web.newVisitorsPerHour, web.maxStreamsPerVisitor, web.guestIdleMinutes, web.maxConcurrentTurns]) {
     if (!Number.isInteger(value) || value < 1) throw new Error('web 中的端口、限流次数和分钟数必须是正整数。')
   }
   if (!Number.isInteger(web.renamesPerMonth) || web.renamesPerMonth < 0) throw new Error('web.renamesPerMonth 必须是不小于 0 的整数。')
+  if (!Number.isInteger(web.maxQueuedTurns) || web.maxQueuedTurns < 0) throw new Error('web.maxQueuedTurns 必须是不小于 0 的整数。')
+  if (web.maxConcurrentTurns > 20 || web.maxQueuedTurns > 200) throw new Error('web.maxConcurrentTurns 最大 20，web.maxQueuedTurns 最大 200。')
   if (web.port > 65535) throw new Error('web.port 最大 65535。')
   // One lowercase segment: the tunnel routes ^/<segment>(/|$) here and other services own the rest of the host.
   if (!/^\/[a-z0-9][a-z0-9-]*$/.test(web.basePath)) throw new Error('web.basePath 必须是单级路径，例如 /alice。')
